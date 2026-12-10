@@ -140,6 +140,11 @@ DEV_CONFIG = {
     "test_floez_sigma": 1.0,                 # Leitfaehigkeit Floez (S/m)
     "test_floez_sigma_bg": 0.01,             # Nebengestein (S/m)
 
+    # Benchmark-Extras (schnell, schaltbar)
+    "benchmark_noise": True,                 # Benchmark-Kurven mit FGM3D-Rauschen
+    "speed_benchmark": True,                 # SimPEG-vs-Surrogate Speed-Vergleich
+    "n_benchmark_models": 1,                 # Modelle im Speed-Benchmark
+
     # Phase 3D: Referenz-Inversion (SimPEG)
     "klassische_inversion": False,           # False = SimPEG-Referenz aus
                                              # (spart Minuten pro Lauf)
@@ -200,6 +205,9 @@ FULL_CONFIG = {
     "test_floez_thickness": 1.0,
     "test_floez_sigma": 1.0,
     "test_floez_sigma_bg": 0.01,
+    "benchmark_noise": True,
+    "speed_benchmark": True,
+    "n_benchmark_models": 3,
 
     # Phase 3D: Referenz-Inversion (SimPEG)
     "klassische_inversion": True,            # True = Referenz-Inversion mit
@@ -677,6 +685,7 @@ def load_checkpoint(checkpoint_file, model, optimizer=None, scheduler=None,
 
 
 def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
+                         times=None,
                          epochs=200, batch_size=64, lr=1e-3, device="cuda",
                          hidden_dims=[256, 512, 512, 256],
                          radii=None, currents=None,
@@ -867,6 +876,22 @@ def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
           f"validation {metrics['val_rmse_log10']:.4f} | "
           f"testing {metrics['test_rmse_log10']:.4f} "
           f"(best epoch {best_epoch + 1})")
+
+    # RMSE pro Zeitkanal auf dem Testset (zeigt schwache Kanaele, z. B. Totzeit)
+    model.eval()
+    with torch.no_grad():
+        with autocast("cuda"):
+            pred_test = model(x_test)
+    pred_log_t = (pred_test.cpu().numpy() * norm_stats["std_y"]
+                  + norm_stats["mu_y"])
+    true_log_t = np.log10(
+        np.abs(responses[idx_test.cpu().numpy()]) + 1e-30)
+    per_ch = np.sqrt(np.mean((pred_log_t - true_log_t) ** 2, axis=0))
+    metrics["test_rmse_per_channel"] = per_ch.tolist()
+    ich = int(np.argmax(per_ch))
+    t_str = f", t={times[ich] * 1e3:.3f} ms" if times is not None else ""
+    print(f"  RMSE pro Kanal (Test): max {per_ch.max():.4f} bei Kanal "
+          f"{ich}{t_str}")
 
     # Normalisierungsparameter zusammen mit Checkpoint speichern
     torch.save(norm_stats, os.path.join(
@@ -2205,6 +2230,80 @@ def run_reference_inversion(model, norm_stats, thicknesses, times,
     return summary
 
 
+def run_speed_benchmark(model, norm_stats, inv_model, inv_norm_stats,
+                        thicknesses, times, src_location, rx_location,
+                        radius, current, device="cuda", n_models=1,
+                        n_iterations=500, inv_lr=0.05, reg_weight=0.001,
+                        max_iter_simpeg=20, seed=42, output_prefix="speed"):
+    """Speed-Benchmark (schaltbar): Surrogate/NN vs. SimPEG - Forward und
+    Inversion auf n_models Zufalls-Untergruenden. Ausgabe: Konsole + JSON +
+    Balken-Plot (log). SimPEG-Inversion nur mit wenigen Iterationen
+    (max_iter_simpeg), damit der Test schnell bleibt.
+    """
+    import time
+    n_layer = len(thicknesses) + 1
+    inverter = SurrogateInversion(model, times, device=device,
+                                  norm_stats=norm_stats, radius=radius,
+                                  current=current)
+    rows = []
+    for k in range(n_models):
+        m = generate_random_1d_model(n_layer, (1e-3, 10.0))
+        t0 = time.time()
+        d = run_1d_tdem_forward(thicknesses, m, times, src_location,
+                                rx_location, radius=radius, current=current)
+        t_fwd_sp = time.time() - t0
+        t0 = time.time()
+        _ = inverter.forward_surrogate(m)
+        t_fwd_su = time.time() - t0
+        t0 = time.time()
+        _ = inverter.invert(d, np.full(n_layer, 1e-2),
+                            n_iterations=n_iterations, lr=inv_lr,
+                            regularization_weight=reg_weight, verbose=False)
+        t_inv_su = time.time() - t0
+        t0 = time.time()
+        if inv_model is not None:
+            _ = invert_direct(inv_model, inv_norm_stats, d, times,
+                              radius=radius, current=current, device=device,
+                              dead_time=inverter.dead_time)
+        t_inv_nn = time.time() - t0
+        t0 = time.time()
+        invert_simpeg_1d(thicknesses, times, d, radius=radius, current=current,
+                         noise=False, max_iter=max_iter_simpeg)
+        t_inv_sp = time.time() - t0
+        rows.append({"model": k, "simpeg_forward_s": t_fwd_sp,
+                     "surrogate_forward_s": t_fwd_su,
+                     "surrogate_inversion_s": t_inv_su,
+                     "nn_direct_inversion_s": t_inv_nn,
+                     "simpeg_inversion_s": t_inv_sp})
+        print(f"  Modell {k+1}/{n_models}: Forward SimPEG {t_fwd_sp*1e3:.1f} ms "
+              f"vs Surrogate {t_fwd_su*1e3:.2f} ms | Inversion SimPEG "
+              f"{t_inv_sp:.1f} s vs Surrogate {t_inv_su:.2f} s vs NN-direkt "
+              f"{t_inv_nn*1e3:.1f} ms")
+    keys = ["simpeg_forward_s", "surrogate_forward_s", "simpeg_inversion_s",
+            "surrogate_inversion_s", "nn_direct_inversion_s"]
+    summary = {"n_models": n_models, "radius_m": radius, "current_A": current,
+               "rows": rows,
+               "median_s": {k: float(np.median([r[k] for r in rows]))
+                            for k in keys}}
+    with open(f"{output_prefix}_benchmark.json", "w") as f:
+        json.dump(summary, f, indent=2, default=str)
+    labels = ["SimPEG\nForward", "Surrogate\nForward", "SimPEG\nInversion",
+              "Surrogate\nInversion", "NN direkt\nInversion"]
+    vals = [summary["median_s"][k] for k in keys]
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.bar(labels, vals)
+    ax.set_yscale("log")
+    ax.set_ylabel("Zeit (s, log)")
+    ax.set_title(f"Speed-Benchmark SimPEG vs Surrogate vs NN-direkt "
+                 f"(R={radius} m, I={current} A, {n_models} Modell(e))")
+    ax.grid(True, axis="y", alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(f"{output_prefix}_benchmark.png", dpi=200)
+    fig.savefig(f"{output_prefix}_benchmark.pdf")
+    print(f"Speed-Benchmark gespeichert: {output_prefix}_benchmark.(png/pdf/json)")
+    return summary
+
+
 def run_pipeline(device="cuda"):
     """Kompletter Lauf (DEV oder FULL), gesteuert ueber CONFIG.
 
@@ -2223,6 +2322,14 @@ def run_pipeline(device="cuda"):
     cfg = CONFIG
     mode = "DEV MODE - Schnelltest" if DEV_MODE else "FULL MODE - Produktionslauf"
     klassisch = cfg.get("klassische_inversion", KLASSISCHE_INVERSION)
+    # Tests innen im trainierten Radius-Bereich halten (Interpolation statt
+    # Extrapolation): radius_test auf hoechstens 80 % des oberen Rands klemmen
+    cfg = dict(cfg)
+    if isinstance(cfg.get("radius"), (tuple, list)):
+        cfg["radius_test"] = min(cfg.get("radius_test", cfg["radius"][0]),
+                                 0.8 * cfg["radius"][1])
+        print(f"radius_test auf {cfg['radius_test']:.1f} m geklemmt "
+              f"(80 % von {cfg['radius'][1]:.0f} m, innen im Trainingsbereich)")
 
     # Eigener zeitstempel-benannter Ordner fuer diesen Lauf
     run_dir = make_run_dir()
@@ -2280,6 +2387,7 @@ def run_pipeline(device="cuda"):
     model, losses, norm_stats, metrics = train_surrogate_mlp(
         models=models,
         responses=responses,
+        times=times,
         n_model_params=n_model_params,
         n_time_channels=n_time_channels,
         epochs=cfg["epochs"],
@@ -2382,6 +2490,7 @@ def run_pipeline(device="cuda"):
     ]
 
     benchmark = []
+    n_stacks_b = cfg.get("n_stacks", 1024)
     for name, true_model in test_models:
         field_data = run_1d_tdem_forward(
             thicknesses, true_model, times,
@@ -2389,12 +2498,25 @@ def run_pipeline(device="cuda"):
             radius=cfg.get("radius_test", cfg["radius"]),
             current=cfg.get("current_test", cfg["current"]),
         )
+        # Forward-Konsistenz: Surrogate-Forward des wahren Modells vs SimPEG
+        fwd_pred = inverter.forward_surrogate(true_model)
+        fwd_rmse = float(np.sqrt(np.mean(
+            (np.log10(np.abs(fwd_pred) + 1e-30)
+             - np.log10(np.abs(field_data) + 1e-30)) ** 2)))
+        # leichtes Rausch-Robustness (geseeded, ohne zusaetzlichen SimPEG-Lauf)
+        noise_dt = None
+        if cfg.get("benchmark_noise", False):
+            field_data = add_receiver_noise(
+                field_data, times, n_stacks=n_stacks_b,
+                seed=cfg.get("seed", 42))
+            noise_dt = compute_noise_dt(times, n_stacks=n_stacks_b)
         result = inverter.invert(
             observed_data=field_data,
             initial_model=initial_model,
             n_iterations=cfg["n_iterations"],
             lr=cfg["inv_lr"],
             regularization_weight=cfg["reg_weight"],
+            noise_dt=noise_dt,
         )
         direct_result = None
         if inv_model is not None:
@@ -2420,6 +2542,7 @@ def run_pipeline(device="cuda"):
                                      if direct_result is not None else None),
             "surrogate_peak_layer": int(np.argmax(result)),
             "true_peak_layer": int(np.argmax(true_model)),
+            "forward_rmse_log10_vs_simpeg": fwd_rmse,
         }
         benchmark.append(entry)
         line = (f"  [{name}] Surrogate: Faktor "
@@ -2432,6 +2555,22 @@ def run_pipeline(device="cuda"):
         print(line)
 
     print(f"\nPhase 3 abgeschlossen ({time.time() - t0:.1f}s)")
+
+    # --- Speed-Benchmark (schaltbar): SimPEG vs Surrogate vs NN-direkt ---
+    speed = None
+    if cfg.get("speed_benchmark", False):
+        print("\n--- Speed-Benchmark (SimPEG vs Surrogate vs NN) ---")
+        speed = run_speed_benchmark(
+            model, norm_stats, inv_model, inv_norm_stats, thicknesses, times,
+            src_location, rx_location,
+            radius=cfg.get("radius_test", 20.0),
+            current=cfg.get("current_test", 5.0),
+            device=device, n_models=cfg.get("n_benchmark_models", 1),
+            n_iterations=cfg["n_iterations"], inv_lr=cfg["inv_lr"],
+            reg_weight=cfg["reg_weight"], max_iter_simpeg=20,
+            seed=cfg.get("seed", 42),
+            output_prefix=os.path.join(run_dir, "speed"),
+        )
 
     # --- Ergebnis-Export und Visualisierung ---
     surrogate_pred = inverter.forward_surrogate(result)
@@ -2449,6 +2588,7 @@ def run_pipeline(device="cuda"):
         "final_train_loss": losses[-1],
         "turnoff": {k: float(v) for k, v in t_off.items()},
         "benchmark": benchmark,
+        "speed_benchmark": speed,
         "true_model": true_model.tolist(),
         "layer_boundaries": np.cumsum(thicknesses).tolist(),
         "inverted_model": result.tolist(),
