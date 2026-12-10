@@ -79,7 +79,7 @@ MU_0 = 4.0e-7 * np.pi              # magnetische Feldkonstante
 # LAUF-PARAMETER: DEV_CONFIG (DEV_MODE=True) / FULL_CONFIG (DEV_MODE=False)
 # =============================================================================
 # Geschaetzte Laufzeiten auf RTX 4070 Mobile (8 GB):
-#   DEV_MODE  (1000 Proben):  ca. 10-15 min
+#   DEV_MODE  (500 Proben):  wenige Minuten
 #   FULL_MODE (10000 Proben): ca. 2-4 h
 #
 # Hinweise zum Tuning:
@@ -102,7 +102,7 @@ DEV_CONFIG = {
     "n_layer": 13,                           # 12 Rasterschichten + Halbraum
 
     # Phase 1: Datengenerierung
-    "n_samples": 50000,                      # Trainingsproben
+    "n_samples": 500,                        # Trainingsproben (DEV: klein fuer schnelles Testen)
     "n_times": 25,                           # Zeitkanaele 1e-5 bis 20e-3 s
     "sigma_range": (1e-3, 10.0),             # Leitfaehigkeit S/m (log-uniform)
     "n_workers": None,                       # CPU-Kerne (None = automatisch)
