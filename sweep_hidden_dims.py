@@ -6,11 +6,15 @@ Pipeline und trainiert der Reihe nach mehrere hidden_dims-Kandidaten auf
 EINEM Datensatz (feste 2000 Proben, fester seed/split -> fairer Vergleich).
 
 Getestet wird auf dem Hold-out-TESTSET (20 %, wurde nie trainiert):
-  - Test-RMSE log10|dB/dt| (Forward-Genauigkeit, die zentrale Kennzahl)
+  FORWARD:
+  - Test-RMSE log10|dB/dt| (die zentrale Kennzahl)
   - Val-RMSE + best epoch (Overfit-Kontrolle)
   - schlechtester Zeitkanal (test_rmse_per_channel)
-  - Parameterzahl, Trainingszeit, Inversionszeit
-  - Inversions-Check auf dem tiefen Floez: Median-Faktor + Peak-Schicht
+  INVERSION (Surrogate-Inversion durch das jeweilige Kandidaten-Netz):
+  - Median-Faktor vs. wahrem Modell auf n_inv_holdout Hold-out-Proben
+    (echte SimPEG-Kurven, eigene Geometrie + Totzeit je Probe)
+  - zusaetzlich Floez-Check: Median-Faktor + Peak-Schicht
+  plus Parameterzahl und Trainingszeit je Kandidat
 
 Empfehlung: kleinste Architektur innerhalb von `tolerance` (default 5 %)
 des besten Test-RMSE (Pareto accuracy-vs-size).
@@ -56,7 +60,8 @@ SWEEP = {
     "epochs": 250,
     "batch_size": 128,
     "lr": 1e-3,
-    "inv_iterations": 200,                 # Inversions-Check pro Architektur
+    "inv_iterations": 200,                 # Inversions-Iterationen pro Probe
+    "n_inv_holdout": 10,                   # Hold-out-Testproben fuers Inversions-Eval
     "tolerance": 0.05,                     # 5 % ueber bestem Test-RMSE
     # Kandidaten: breit-flach vs. tief-schmal (siehe Diskussion)
     "hidden_dims_list": [
@@ -108,6 +113,15 @@ def main():
             output_file=data_file,
         )
 
+    # Hold-out-Testindizes exakt wie in train_surrogate_mlp (gleicher
+    # seed/split) -> faires Inversions-Eval auf nie gesehenen Proben
+    f_learn, f_val, _ = SWEEP["split"]
+    perm = np.random.default_rng(SWEEP["seed"]).permutation(len(models))
+    n_learn, n_val = int(f_learn * len(models)), int(f_val * len(models))
+    idx_inv = perm[n_learn + n_val:][:SWEEP["n_inv_holdout"]]
+    print(f"Inversions-Eval auf {len(idx_inv)} Hold-out-Testproben "
+          f"(20 %-Split, seed={SWEEP['seed']})")
+
     # --- Inversions-Check: tiefes Floez, EINMAL SimPEG-Forward ---
     radius_test = cfg.get("radius_test", 20.0)
     current_test = cfg.get("current_test", 5.0)
@@ -154,6 +168,24 @@ def main():
         med_factor = float(10 ** np.median(
             np.abs(np.log10(res) - np.log10(floez))))
 
+        # Inversions-Eval auf dem Hold-out-Testset (echte SimPEG-Kurven,
+        # eigene Geometrie + Totzeit je Probe)
+        t0 = time.time()
+        inv_factors = []
+        for j in idx_inv:
+            inv_j = m.SurrogateInversion(
+                model, times, device=device, norm_stats=norm_stats,
+                radius=float(radii[j]), current=float(currents[j]))
+            res_j = inv_j.invert(
+                observed_data=responses[j],
+                initial_model=np.full(n_layer, 1e-2),
+                n_iterations=SWEEP["inv_iterations"], lr=cfg["inv_lr"],
+                regularization_weight=cfg["reg_weight"], verbose=False)
+            inv_factors.append(float(10 ** np.median(
+                np.abs(np.log10(res_j) - np.log10(models[j])))))
+        t_inv_ho = (time.time() - t0) / len(idx_inv)
+        inv_med_holdout = float(np.median(inv_factors))
+
         row = {
             "hidden_dims": hd,
             "params": count_params(model),
@@ -164,6 +196,8 @@ def main():
             "worst_channel_rmse": float(max(metrics["test_rmse_per_channel"])),
             "train_s": round(t_train, 1),
             "inv_s": round(t_inv, 2),
+            "inv_holdout_s": round(t_inv_ho, 3),
+            "inv_median_factor_holdout": inv_med_holdout,
             "inv_median_factor_floez": med_factor,
             "inv_peak_layer": int(np.argmax(res)),
             "floez_true_peak_layer": int(np.argmax(floez)),
@@ -171,8 +205,10 @@ def main():
         rows.append(row)
         print(f"  params={row['params']}  test_rmse={row['test_rmse_log10']:.4f}"
               f"  val={row['val_rmse_log10']:.4f}  worst_ch="
-              f"{row['worst_channel_rmse']:.4f}  train={t_train:.0f}s"
-              f"  inv={t_inv:.1f}s  floez_faktor={med_factor:.2f}")
+              f"{row['worst_channel_rmse']:.4f}  train={t_train:.0f}s")
+        print(f"  inversion hold-out: faktor={inv_med_holdout:.2f} "
+              f"({t_inv_ho:.2f}s/Probe) | floez: faktor={med_factor:.2f}, "
+              f"peak={int(np.argmax(res))} (wahr {int(np.argmax(floez))})")
 
     # --- Auswertung: JSON + Plot + Empfehlung ---
     out_json = os.path.join(SWEEP["out_dir"], "sweep_results.json")
@@ -182,35 +218,48 @@ def main():
     import matplotlib.pyplot as plt
     params = [r["params"] for r in rows]
     test_rmse = [r["test_rmse_log10"] for r in rows]
-    inv_s = [r["inv_s"] for r in rows]
+    inv_fac = [r["inv_median_factor_holdout"] for r in rows]
     labels = ["x".join(map(str, r["hidden_dims"])) for r in rows]
-    fig, ax = plt.subplots(figsize=(9, 5))
-    sc = ax.scatter(params, test_rmse, c=inv_s, cmap="viridis", s=80)
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    ax = axes[0]
+    ax.scatter(params, test_rmse, s=80, c="tab:blue")
     for p, e, lab in zip(params, test_rmse, labels):
         ax.annotate(lab, (p, e), textcoords="offset points",
                     xytext=(6, 4), fontsize=8)
     ax.set_xscale("log")
     ax.set_xlabel("Parameterzahl (log)")
-    ax.set_ylabel("Test-RMSE log10|dB/dt| (Hold-out, 20 %)")
-    ax.set_title("hidden_dims-Sweep (2000 Proben, fester seed/split)\n"
-                 "Farbe = Inversionszeit (s)")
-    plt.colorbar(sc, ax=ax, label="Inversionszeit (s)")
+    ax.set_ylabel("Test-RMSE log10|dB/dt|")
+    ax.set_title(f"FORWARD (Hold-out 20 %, {SWEEP['n_samples']} Proben)")
     ax.grid(True, alpha=0.3)
+    ax = axes[1]
+    ax.scatter(params, inv_fac, s=80, c="tab:red")
+    for p, e, lab in zip(params, inv_fac, labels):
+        ax.annotate(lab, (p, e), textcoords="offset points",
+                    xytext=(6, 4), fontsize=8)
+    ax.axhline(1.0, color="k", lw=1, ls="--")
+    ax.set_xscale("log")
+    ax.set_xlabel("Parameterzahl (log)")
+    ax.set_ylabel("Median-Faktor vs. wahrem Modell (1 = perfekt)")
+    ax.set_title(f"INVERSION (Hold-out, {SWEEP['n_inv_holdout']} Proben)")
+    ax.grid(True, alpha=0.3)
+    fig.suptitle("hidden_dims-Sweep (fester seed/split)")
     fig.tight_layout()
     fig.savefig(os.path.join(SWEEP["out_dir"], "sweep_hidden_dims.png"),
                 dpi=200)
     print(f"\nErgebnisse: {out_json} + sweep_hidden_dims.png")
 
     best = min(test_rmse)
+    best_inv = min(r["inv_median_factor_holdout"] for r in rows)
     tol = SWEEP["tolerance"]
     cands = [r for r in rows if r["test_rmse_log10"] <= best * (1 + tol)]
     rec = min(cands, key=lambda r: r["params"])
-    print(f"\nBestes Test-RMSE: {best:.4f}")
-    print(f"Empfehlung (kleinste Architektur innerhalb {tol:.0%} des Besten): "
-          f"hidden_dims={rec['hidden_dims']} "
+    print(f"\nBestes Test-RMSE (forward): {best:.4f} | bester "
+          f"Inversions-Faktor (hold-out): {best_inv:.2f}")
+    print(f"Empfehlung (kleinste Architektur innerhalb {tol:.0%} des besten "
+          f"Forward-RMSE): hidden_dims={rec['hidden_dims']} "
           f"(params={rec['params']}, test_rmse={rec['test_rmse_log10']:.4f}, "
-          f"inv={rec['inv_s']:.1f}s, floez_faktor="
-          f"{rec['inv_median_factor_floez']:.2f})")
+          f"inv_holdout_faktor={rec['inv_median_factor_holdout']:.2f}, "
+          f"floez_faktor={rec['inv_median_factor_floez']:.2f})")
     return rows, rec
 
 

@@ -129,7 +129,9 @@ DEV_CONFIG = {
     "current_test": 5.0,                     # Tests (Skalar, im Bereich)
 
     # Phase 2: Surrogate-Training
-    "hidden_dims": [256, 512, 512, 256],          # MLP-Architektur (Forward)
+    "hidden_dims": [256, 256],                   # MLP-Architektur (Forward);
+                                             # Sweep-Empfehlung (Pareto), siehe
+                                             # sweep_hidden_dims.py
     "epochs": 250,                           # Trainingsepochen
     "batch_size": 128,                        # Batch-Groesse
     "lr": 1e-3,                              # Lernrate
@@ -190,7 +192,8 @@ FULL_CONFIG = {
     "current_test": 5.0,                     # Tests (Skalar, im Bereich)
 
     # Phase 2: Surrogate-Training
-    "hidden_dims": [256, 512, 512, 256],
+    "hidden_dims": [256, 256],                   # Sweep-Empfehlung (Pareto);
+                                             # bei 100k Proben ggf. erneut sweepen
     "epochs": 300,
     "batch_size": 128,
     "lr": 1e-3,
@@ -621,7 +624,7 @@ class TDEMSurrogateMLP(nn.Module):
     """
 
     def __init__(self, n_model_params, n_time_channels,
-                 hidden_dims=[256, 512, 512, 256], n_cond=2):
+                 hidden_dims=[256, 256], n_cond=2):
         super().__init__()
         self.n_cond = n_cond
         layers = []
@@ -728,7 +731,7 @@ def load_checkpoint(checkpoint_file, model, optimizer=None, scheduler=None,
 def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
                          times=None,
                          epochs=200, batch_size=64, lr=1e-3, device="cuda",
-                         hidden_dims=[256, 512, 512, 256],
+                         hidden_dims=[256, 256],
                          radii=None, currents=None,
                          seed=42, split=(0.6, 0.2, 0.2),
                          resume_file=None,
