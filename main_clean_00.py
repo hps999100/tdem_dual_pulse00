@@ -38,50 +38,56 @@ import matplotlib.pyplot as plt
 from simpeg import maps
 import simpeg.electromagnetics.time_domain as tdem
 
-# --- Sensor-Konfiguration (Empfaengerrauschmodell) ---
-# FGM3D/75: 20 pT/sqrt(Hz). Cut-off-Frequenz: Standardversion 2 kHz,
-# verwendete Geraeteversion 4 kHz. Wirkt auf die Fruehzeit-Kanaele
-# (hoehere Bandbreite = mehr Rauschen, aber auch schnelleres Signal).
+# =============================================================================
+# HAUPT-EINSTELLUNGEN - ALLE WICHTIGEN SCHALTER UND HARDWARE-PARAMETER AN
+# EINER STELLE. Darunter folgen DEV_CONFIG / FULL_CONFIG (Lauf-Parameter).
+# =============================================================================
+
+# --- Modus -------------------------------------------------------------------
+# DEV_MODE = True  -> DEV_CONFIG (Schnelltest, Iterieren beim Entwickeln)
+# DEV_MODE = False -> FULL_CONFIG (Produktionslauf)
+DEV_MODE = True
+
+# Klassische SimPEG-Referenz-Inversion (nur wenige Testfaelle am Ende,
+# minutenlang). Fallback-Wert; in DEV_CONFIG/FULL_CONFIG ueber den Key
+# "klassische_inversion" steuerbar (DEV: False = Lauf ganz ohne SimPEG).
+KLASSISCHE_INVERSION = True
+
+# --- Empfaenger (Rauschmodell) ------------------------------------------------
+# FGM3D/75: 20 pT/sqrt(Hz). Cut-off: Standardversion 2 kHz, verwendete
+# Geraeteversion 4 kHz. Wirkt auf die Fruehzeit-Kanaele (hoehe Bandbreite
+# = mehr Rauschen, aber auch schnelleres Signal).
 SENSOR_BW_HZ = 4000.0
 
-# --- Turn-off-Konfiguration (Totzeit-Schaetzung) ---
-# Ramp-off der Sendeschleife ueber TVS + Parallelwiderstand: Beim Oeffnen
-# des Schalters klemmt die TVS die induktive Spitze (~300 V), danach klingt
-# der Schleifenstrom exponentiell ueber den Parallelwiderstand ab.
-# Kanaele frueher als t_excl duerfen nicht invertiert werden (das Surrogate
-# ist auf idealen Step-off trainiert).
-LOOP_WIRE_RADIUS_M = 0.001        # Drahtradius der Sendeschleife (m)
+# --- Sendeschleife / Turn-off (Totzeit-Schaetzung) ----------------------------
+# Ramp-off ueber TVS + Parallelwiderstand: Beim Oeffnen des Schalters klemmt
+# die TVS die induktive Spitze (~300 V), danach klingt der Schleifenstrom
+# exponentiell ueber den Parallelwiderstand ab. Kanaele frueher als t_excl
+# werden in der Inversion ausgeschlossen (Surrogate ist auf idealen
+# Step-off trainiert).
+# HINWEIS: LOOP_WIRE_RADIUS_M ist der DRAHTRADIUS (Querschnitt der Leitung),
+# NICHT der Schleifenradius! Schleifenradius und -strom stehen in den
+# CONFIGs unten ("radius", "current", z. B. 10-100 m).
+LOOP_WIRE_RADIUS_M = 0.001        # Drahtradius (m); 1 mm ~ 3.1 mm^2 Kupferquerschnitt
 LOOP_N_TURNS = 1                  # Windungszahl der Sendeschleife
-TVS_CLAMP_VOLTAGE = 300.0         # Klemmspannung der TVS (V)
+TVS_CLAMP_VOLTAGE = 300.0         # Klemmspannung der TVS (V) - Spitze im Scope
 R_PARALLEL_OHM = 2200.0           # Parallelwiderstand zur Schleife (Ohm, 2k2)
-COPPER_RESISTIVITY_OHM_M = 1.68e-8
-MU_0 = 4.0e-7 * np.pi
+COPPER_RESISTIVITY_OHM_M = 1.68e-8  # Kupfer; nur fuer R_loop (gegen 2k2 klein)
+MU_0 = 4.0e-7 * np.pi              # magnetische Feldkonstante
 
 
 # =============================================================================
-# KONFIGURATION - ALLE PARAMETER ZENTRAL HIER ANPASSEN
+# LAUF-PARAMETER: DEV_CONFIG (DEV_MODE=True) / FULL_CONFIG (DEV_MODE=False)
 # =============================================================================
-# DEV_MODE = True  -> Parameter aus DEV_CONFIG verwenden
-# DEV_MODE = False -> Parameter aus FULL_CONFIG verwenden
-#
 # Geschaetzte Laufzeiten auf RTX 4070 Mobile (8 GB):
 #   DEV_MODE  (1000 Proben):  ca. 10-15 min
 #   FULL_MODE (10000 Proben): ca. 2-4 h
 #
 # Hinweise zum Tuning:
-#   - Surrogate-RMSE (log10-Raum) unter 0.05 = brauchbar fuer Inversion
+#   - Surrogate-Test-RMSE (log10, Hold-out) unter 0.05 = brauchbar
 #   - Bei konstantem Inversionsergebnis: mehr Proben/Epochen oder groesseres MLP
 #   - Regularisierungsgewicht senken (0.001), wenn Kontraste zu stark geglaettet
 # =============================================================================
-
-DEV_MODE = True
-
-# Klassische SimPEG-Referenz-Inversion nach den Surrogate-Tests
-# (Validierung des Surrogates am Ende der Kette; minutenlang, daher
-#  abschaltbar). Wirkt als Fallback; in DEV_CONFIG/FULL_CONFIG ueber
-#  den Key "klassische_inversion" zentral steuerbar (DEV: False =
-#  schneller Iterationslauf ganz ohne SimPEG-Referenz).
-KLASSISCHE_INVERSION = True
 
 
 # --- Parameter fuer DEV_MODE (Schnelltest, Iterieren beim Entwickeln) -------
