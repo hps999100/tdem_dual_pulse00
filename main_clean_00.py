@@ -10,8 +10,8 @@ Created on Wed Sep 23 17:31:46 2026
 # =============================================================================
 # Dieses File enthaelt Vorlagen fuer alle drei Projektphasen:
 #   Phase 1: Trainingsdatengenerierung mit SimPEG
-#   Phase 2: Surrogate-Modell-Training mit PyTorch
-#   Phase 3: Inversion mit Surrogate
+#   Phase 2: Surrogate-Modell-Training mit PyTorch (Forward + Inversionsnetz)
+#   Phase 3: Inversion (Surrogate-basiert und direkt per InvNet)
 #
 # Abhaengigkeiten:
 #   pip install simpeg torch numpy scipy matplotlib
@@ -117,10 +117,12 @@ DEV_CONFIG = {
     "current_test": 5.0,                     # Tests (Skalar, im Bereich)
 
     # Phase 2: Surrogate-Training
-    "hidden_dims": [256, 512, 512, 256],          # MLP-Architektur
+    "hidden_dims": [256, 512, 512, 256],          # MLP-Architektur (Forward)
     "epochs": 250,                           # Trainingsepochen
     "batch_size": 128,                        # Batch-Groesse
     "lr": 1e-3,                              # Lernrate
+    "train_inversion_net": True,             # End-to-End-InvNet mittrainieren
+    "inv_hidden_dims": [512, 512, 256],      # Architektur Inversionsnetz
 
     # Phase 3: Inversion / Multi-Test
     "n_stacks": 1024,                        # Stackings pro Sondierung
@@ -171,6 +173,8 @@ FULL_CONFIG = {
     "epochs": 300,
     "batch_size": 128,
     "lr": 1e-3,
+    "train_inversion_net": True,
+    "inv_hidden_dims": [512, 512, 256],
 
     # Phase 3: Inversion / Multi-Test
     "n_stacks": 1024,                        # wie DEV-validiert (Feldfall)
@@ -851,6 +855,221 @@ def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
         os.path.dirname(checkpoint_file), "norm_stats.pth"))
 
     return model, train_losses, norm_stats, metrics
+
+
+# =============================================================================
+# PHASE 2D: End-to-End-Inversionsnetz (Variante B: Kurve -> Modell direkt)
+# =============================================================================
+# Ergaenzt das Forward-Surrogate (Phase 2A): statt Inversion per Adam durch
+# das Surrogate wird hier das INVERSE Mapping kurve -> sigma direkt trainiert.
+# Kein SimPEG-Gegenpart noetig: die Trainingsdaten enthalten ja die wahren
+# Untergruende (aus Phase 1). Wichtig: konsequente Logarithmierung -
+# log10(sigma) als Ziel, log10|dB/dt| und log10(t) als Eingabe (die Zeitachse
+# ist log-abgetastet), plus log10(radius)/log10(current) als Konditionierung.
+# =============================================================================
+
+
+class TDEMInversionMLP(nn.Module):
+    """End-to-End-Inversionsnetz: Abklingkurve -> Leitfaehigkeitsmodell.
+
+    Input:  [log10|dB/dt| je Kanal (n_times) | log10(t) je Kanal (n_times)
+             | log10(radius) | log10(current)] - z-score-normalisiert
+    Output: log10(sigma) je Schicht (n_model_params), z-score-normalisiert
+    """
+
+    def __init__(self, n_time_channels, n_model_params,
+                 hidden_dims=(512, 512, 256), n_cond=2):
+        super().__init__()
+        in_dim = 2 * n_time_channels + n_cond
+        layers = []
+        for h_dim in hidden_dims:
+            layers.extend([
+                nn.Linear(in_dim, h_dim),
+                nn.ReLU(),
+                nn.BatchNorm1d(h_dim),
+                nn.Dropout(0.1),
+            ])
+            in_dim = h_dim
+        layers.append(nn.Linear(in_dim, n_model_params))
+        self.network = nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.network(x)
+
+
+def _build_inv_features(responses, times, radii=None, currents=None):
+    """Eingabematrix fürs Inversionsnetz (log-Raum):
+    log10|dB/dt| je Kanal + log10(t) je Kanal + optional log10(radius/current).
+    responses: (n, n_times) oder (n_times,); times: (n_times,)
+    """
+    responses = np.atleast_2d(np.asarray(responses, dtype=np.float64))
+    t_log = np.log10(np.asarray(times, dtype=np.float64))
+    feats = [np.log10(np.abs(responses) + 1e-30),
+             np.broadcast_to(t_log, responses.shape)]
+    if radii is not None and currents is not None:
+        feats.append(np.log10(np.asarray(radii, dtype=np.float64))[:, None])
+        feats.append(np.log10(np.asarray(currents, dtype=np.float64))[:, None])
+    return np.hstack(feats)
+
+
+def train_inversion_mlp(responses, models, times, n_model_params,
+                        n_time_channels,
+                        epochs=200, batch_size=64, lr=1e-3, device="cuda",
+                        hidden_dims=(512, 512, 256),
+                        radii=None, currents=None,
+                        seed=42, split=(0.6, 0.2, 0.2),
+                        checkpoint_every=25,
+                        checkpoint_file="tdem_inversion_checkpoint.pth"):
+    """Trainiert das End-to-End-Inversionsnetz (Kurve -> log10 sigma).
+
+    Nutzt dieselben (Kurve, Modell)-Paare wie das Forward-Surrogate und
+    denselben seed/split -> identische Learning/Val/Test-Partition.
+    Ziel: log10(sigma) je Schicht (nie negativ); Eingabe: log10|dB/dt|,
+    log10(t) je Kanal und Konditionierung - alles z-score-normalisiert.
+
+    Rueckgabe: model, train_losses, norm_stats, metrics
+    (RMSE in log10-sigma-Raum je Partition; test = Hold-out)
+    """
+    import copy
+
+    x_raw = _build_inv_features(responses, times, radii, currents)
+    y_raw = np.log10(np.asarray(models, dtype=np.float64))
+    mu_x, std_x = x_raw.mean(axis=0), x_raw.std(axis=0) + 1e-12
+    mu_y, std_y = y_raw.mean(axis=0), y_raw.std(axis=0) + 1e-12
+    norm_stats = {"mu_x": mu_x, "std_x": std_x, "mu_y": mu_y, "std_y": std_y}
+
+    x_all = torch.FloatTensor((x_raw - mu_x) / std_x).to(device)
+    y_all = torch.FloatTensor((y_raw - mu_y) / std_y).to(device)
+    n_total = x_all.shape[0]
+
+    # identischer Split wie beim Forward-Netz (gleicher seed)
+    f_learn, f_val, f_test = split
+    assert abs(f_learn + f_val + f_test - 1.0) < 1e-9, \
+        "split muss sich zu 1.0 summieren"
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_total)
+    n_learn = int(f_learn * n_total)
+    n_val = int(f_val * n_total)
+    idx_learn = torch.as_tensor(perm[:n_learn], device=device)
+    idx_val = torch.as_tensor(perm[n_learn:n_learn + n_val], device=device)
+    idx_test = torch.as_tensor(perm[n_learn + n_val:], device=device)
+    x_learn, y_learn = x_all[idx_learn], y_all[idx_learn]
+    x_val, y_val = x_all[idx_val], y_all[idx_val]
+    x_test = x_all[idx_test]
+
+    n_cond = 2 if (radii is not None and currents is not None) else 0
+    model = TDEMInversionMLP(n_time_channels, n_model_params,
+                             hidden_dims=hidden_dims,
+                             n_cond=n_cond).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=epochs)
+    criterion = nn.MSELoss()
+    scaler = GradScaler("cuda")
+
+    train_losses, val_losses = [], []
+    best_val_loss, best_epoch, best_state = float("inf"), -1, None
+    model.train()
+
+    for epoch in range(epochs):
+        epoch_loss = 0.0
+        perm_b = torch.randperm(len(idx_learn), device=device)
+        n_batches = (len(idx_learn) + batch_size - 1) // batch_size
+        for batch_idx in range(n_batches):
+            idx = perm_b[batch_idx * batch_size:(batch_idx + 1) * batch_size]
+            optimizer.zero_grad()
+            with autocast("cuda"):
+                loss = criterion(model(x_learn[idx]), y_learn[idx])
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            epoch_loss += loss.item()
+        scheduler.step()
+        train_losses.append(epoch_loss / n_batches)
+
+        model.eval()
+        with torch.no_grad():
+            with autocast("cuda"):
+                val_loss = criterion(model(x_val), y_val).item() \
+                    if len(idx_val) > 0 else float("nan")
+        model.train()
+        val_losses.append(val_loss)
+        if val_loss < best_val_loss:
+            best_val_loss, best_epoch = val_loss, epoch
+            best_state = copy.deepcopy(model.state_dict())
+
+        if (epoch + 1) % 10 == 0:
+            print(f"InvNet Epoch {epoch+1}/{epochs} - "
+                  f"Loss: {train_losses[-1]:.6e} - Val: {val_loss:.6e}")
+        if (epoch + 1) % checkpoint_every == 0 or (epoch + 1) == epochs:
+            save_checkpoint(model, optimizer, scheduler, epoch,
+                            train_losses, checkpoint_file)
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    def _rmse(idx_part, x_part):
+        model.eval()
+        with torch.no_grad():
+            with autocast("cuda"):
+                pred = model(x_part)
+        pred_log = pred.cpu().numpy() * std_y + mu_y
+        true_log = y_raw[idx_part.cpu().numpy()]
+        return float(np.sqrt(np.mean((pred_log - true_log) ** 2)))
+
+    metrics = {
+        "seed": seed,
+        "split": [f_learn, f_val, f_test],
+        "n_learn": int(len(idx_learn)),
+        "n_val": int(len(idx_val)),
+        "n_test": int(len(idx_test)),
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val_loss,
+        "val_losses": val_losses,
+        "train_rmse_log10_sigma": _rmse(idx_learn, x_learn),
+        "val_rmse_log10_sigma": _rmse(idx_val, x_val),
+        "test_rmse_log10_sigma": _rmse(idx_test, x_test),
+    }
+    print(f"InvNet RMSE log10(sigma): learning "
+          f"{metrics['train_rmse_log10_sigma']:.4f} | validation "
+          f"{metrics['val_rmse_log10_sigma']:.4f} | testing "
+          f"{metrics['test_rmse_log10_sigma']:.4f} "
+          f"(best epoch {best_epoch + 1})")
+
+    torch.save(norm_stats, os.path.join(
+        os.path.dirname(checkpoint_file), "inv_norm_stats.pth"))
+    return model, train_losses, norm_stats, metrics
+
+
+def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
+                  device="cuda", dead_time=0.0):
+    """Direkte Inversion einer Abklingkurve mit dem trainierten InvNet.
+
+    Parameter:
+        inv_model, inv_norm: Rueckgabe von train_inversion_mlp
+        data: dB/dt (n_times,)
+        times: Zeitkanaele (s)
+        radius, current: Konditionierung (falls trainiert)
+        dead_time: Kanaele mit t < dead_time werden ausgeblendet
+                   (Eingabe auf 0 gesetzt)
+
+    Rueckgabe:
+        sigma-Modell (n_layer,) in S/m
+    """
+    r_arr = np.array([radius], dtype=np.float64) if radius is not None else None
+    c_arr = np.array([current], dtype=np.float64) if current is not None else None
+    x_raw = _build_inv_features(np.asarray(data, dtype=np.float64)[None, :],
+                                times, radii=r_arr, currents=c_arr)
+    x = (x_raw - inv_norm["mu_x"]) / inv_norm["std_x"]
+    n_times = len(times)
+    if dead_time > 0.0:
+        x[0, :n_times][np.asarray(times, dtype=np.float64) < dead_time] = 0.0
+    inv_model.eval()
+    with torch.no_grad():
+        with autocast("cuda"):
+            y = inv_model(torch.FloatTensor(x).to(device))
+    sigma_log = y.cpu().numpy()[0] * inv_norm["std_y"] + inv_norm["mu_y"]
+    return 10 ** sigma_log
 
 
 # =============================================================================
@@ -2637,6 +2856,25 @@ def run_pipeline(device="cuda"):
           f"test {rmse:.4f} "
           f"{'(OK)' if rmse < 0.05 else '(zu hoch - Parameter erhoehen!)'}")
 
+    # --- Phase 2D: End-to-End-Inversionsnetz trainieren (gleicher Split) ---
+    inv_model = inv_norm_stats = inv_metrics = None
+    if cfg.get("train_inversion_net", True):
+        print(f"\n--- Phase 2D: InvNet-Training ({cfg['epochs']} Epochen) ---")
+        inv_model, _, inv_norm_stats, inv_metrics = train_inversion_mlp(
+            responses=responses, models=models, times=times,
+            n_model_params=n_model_params, n_time_channels=n_time_channels,
+            epochs=cfg["epochs"], batch_size=cfg["batch_size"], lr=cfg["lr"],
+            device=device,
+            hidden_dims=cfg.get("inv_hidden_dims", [512, 512, 256]),
+            radii=radii, currents=currents,
+            seed=cfg.get("seed", 42),
+            split=tuple(cfg.get("split", (0.6, 0.2, 0.2))),
+            checkpoint_file=os.path.join(run_dir,
+                                         "tdem_inversion_checkpoint.pth"),
+        )
+        torch.save(inv_model.state_dict(),
+                   os.path.join(run_dir, "inversion_mlp_final.pth"))
+
     # --- Phase 3: Inversion ---
     print(f"\n--- Phase 3: Inversion ({cfg['n_iterations']} Iterationen) ---")
 
@@ -2681,6 +2919,22 @@ def run_pipeline(device="cuda"):
         regularization_weight=cfg["reg_weight"],
     )
 
+    # --- Phase 3 (Variante B): direkte Inversion per trainiertem InvNet ---
+    direct_result = None
+    if inv_model is not None:
+        direct_result = invert_direct(
+            inv_model, inv_norm_stats, field_data, times,
+            radius=cfg.get("radius_test", 20.0),
+            current=cfg.get("current_test", 5.0),
+            device=device, dead_time=inverter.dead_time,
+        )
+        surr_rel = float(np.mean(np.abs(result - true_model)
+                                 / true_model * 100))
+        dir_rel = float(np.mean(np.abs(direct_result - true_model)
+                                / true_model * 100))
+        print(f"Direkte NN-Inversion: mittl. rel. Fehler {dir_rel:.1f} % | "
+              f"Surrogate-Inversion: {surr_rel:.1f} %")
+
     print(f"\nPhase 3 abgeschlossen ({time.time() - t0:.1f}s)")
 
     # --- Ergebnis-Export und Visualisierung ---
@@ -2693,6 +2947,9 @@ def run_pipeline(device="cuda"):
         "config": cfg,
         "surrogate_rmse_log10": rmse,
         "surrogate_metrics": metrics,
+        "inversion_net_metrics": inv_metrics,
+        "direct_inverted_model": (direct_result.tolist()
+                                  if direct_result is not None else None),
         "final_train_loss": losses[-1],
         "turnoff": {k: float(v) for k, v in t_off.items()},
         "true_model": true_model.tolist(),
