@@ -52,7 +52,7 @@ for _fn in ("make_deep_floez_model", "train_inversion_mlp", "invert_direct",
             f"aus dem Repo-Ordner starten: python sweep_hidden_dims.py")
 
 SWEEP = {
-    "n_samples": 2000,                     # Proben nur fuer den Sweep
+    "n_samples": 10000,                    # Proben nur fuer den Sweep
     "seed": 42,
     "split": (0.6, 0.2, 0.2),
     "epochs": 250,
@@ -93,7 +93,9 @@ def main():
     n_layer = len(thicknesses) + 1
 
     # --- Datensatz EINMAL generieren (SimPEG, fixer seed) und cachen ---
-    data_file = os.path.join(SWEEP["out_dir"], "sweep_data.npz")
+    data_file = os.path.join(
+        SWEEP["out_dir"],
+        f"sweep_data_n{SWEEP['n_samples']}_s{SWEEP['seed']}.npz")
     if os.path.exists(data_file):
         d = np.load(data_file)
         models, responses = d["models"], d["responses"]
@@ -217,7 +219,7 @@ def main():
     ax.set_xscale("log")
     ax.set_xlabel("Parameterzahl (log)")
     ax.set_ylabel("Test-RMSE log10(sigma)")
-    ax.set_title(f"INVERSION-NN direkt (Hold-out 20 %, {SWEEP['n_samples']} Proben)")
+    ax.set_title(f"Inversions-NN (Hold-out 20 %, {SWEEP['n_samples']} Proben)")
     ax.grid(True, alpha=0.3)
     ax = axes[1]
     ax.scatter(params, inv_fac, s=80, c="tab:red")
