@@ -1,4 +1,15 @@
 # -*- coding: utf-8 -*-
+# =============================================================================
+# TODO (noch NICHT programmiert):
+# 1. xyz-Empfaengerpunkte: Messpunkte unabhaengig von der Quelle aufnehmbar
+#    (Sender anfangs auf [0,0,0]), wie in SimPEG - d. h. rx_location als Liste
+#    von xyz-Punkten statt nur ko-lokal [0,0,0.5]; mehrere Empfaenger je
+#    Sondierung (Offset-Messungen) ins Surrogate/InvNet uebernehmen.
+# 2. Dual-Pulse mit verringerter Stromstaerke: zweiter, schwaecherer Puls fuer
+#    bessere Aufloesung in den oberen Bereichen (fruehe Zeiten); dazu
+#    Puls-Parameter (z. B. zweiter Stromwert) als zusaetzliche Konditionierung
+#    in Forward-NN und Inversions-NN.
+# =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
 
