@@ -9,6 +9,10 @@
 #    bessere Aufloesung in den oberen Bereichen (fruehe Zeiten); dazu
 #    Puls-Parameter (z. B. zweiter Stromwert) als zusaetzliche Konditionierung
 #    im Inversions-NN.
+# 3. Felddaten einlesen: txt/CSV-Datei mit gemessener dB/dt-Kurve
+#    (Zeit + dB/dt-Spalten, ggf. mehrere Stationen/Dateien je Lauf) plus
+#    Geometrie (Loop-Radius, Strom) -> invert_direct auf die Kurve;
+#    Totzeit-Kanaele (t < t_excl) dabei maskieren.
 # =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
