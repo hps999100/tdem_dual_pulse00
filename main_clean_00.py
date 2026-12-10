@@ -481,6 +481,19 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
     if n_workers is None:
         n_workers = max(1, os.cpu_count() - 1)  # 1 Kern fuer System frei
 
+    # Spawn-sicher: Worker-Funktionen muessen aus einer echten Datei
+    # importierbar sein. Laeuft das Skript nicht als gespeicherte Datei
+    # (Konsole / unsaved Spyder-Zelle: __main__ ohne __file__), schlaegt
+    # multiprocessing.spawn fehl -> automatisch seriell weiterrechnen.
+    import sys
+    if getattr(sys.modules.get("__main__"), "__file__", None) is None:
+        if n_workers != 1:
+            print("Hinweis: Skript laeuft nicht als gespeicherte Datei "
+                  "(__main__ ohne __file__) - spawn-Multiprocessing nicht "
+                  "moeglich, rechne seriell (n_workers=1). Zum Beschleunigen: "
+                  "Datei speichern und als 'python main_clean_00.py' starten.")
+        n_workers = 1
+
     # Bloecke bilden: grob 50 Bloecke pro Worker fuer gleichmaessige Last
     n_blocks = max(n_workers * 50, 100)
     block_size = int(np.ceil(n_samples / n_blocks))
@@ -3102,9 +3115,11 @@ def run_pipeline(device="cuda"):
 
 
 if __name__ == "__main__":
-    # Windows/multiprocessing: sicherstellen, dass der Spawn-Schutz
-    # greift (Worker-Funktionen muessen aus einer gespeicherten Datei
-    # importierbar sein; Skript NICHT aus Konsole/Temp-Datei starten).
+    # Windows/multiprocessing: Spawn-Schutz. Worker-Funktionen muessen aus
+    # einer gespeicherten Datei importierbar sein - NICHT aus der Konsole
+    # oder einer ungespeicherten Spyder-Zelle starten (sonst kann spawn
+    # _init_worker/_forward_worker nicht pickeln). generate_training_data_1d
+    # faellt in dem Fall automatisch auf seriell zurueck.
     multiprocessing.freeze_support()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Verfuegbares Geraet: {device}")
