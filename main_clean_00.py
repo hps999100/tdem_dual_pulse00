@@ -461,7 +461,8 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
                                sigma_range=(1e-3, 10.0),
                                radius=20.0, current=5.0,
                                n_workers=None, seed=42,
-                               output_file="tdem_1d_training_data.npz"):
+                               output_file="tdem_1d_training_data.npz",
+                               cache_json=None):
     """Generiert einen 1D-Trainingsdatensatz auf festem Raster (multi-core).
 
     Trainingsmodelle: NUR zufaelliger Untergrund - jede Schicht unabhaengig
@@ -479,15 +480,30 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
         current: Sendestrom in A - Skalar ODER (min, max)
         n_workers: Anzahl CPU-Kerne (None = automatisch, max. logische Kerne)
         seed: Seed fuer die reproduzierbare Datengenerierung
-        output_file: Dateiname fuer Speicherung
+        output_file: Dateiname fuer Speicherung (.npz)
+        cache_json: optionaler Pfad zu einer JSON-Cache-Datei; existiert sie,
+            wird der Datensatz daraus geladen statt neu via SimPEG generiert
+            (spart Minuten pro Lauf); beim Generieren wird sie zusaetzlich
+            geschrieben
 
     Rueckgabe:
         models, responses, radii, currents: Arrays; radii/currents enthalten
         den je Probe verwendeten Radius/Strom (bei fester Konfiguration
         konstante Arrays). Speichert zusaetzlich alles als .npz-Datei
     """
-    import multiprocessing as mp
+    import json
     import os
+
+    # JSON-Cache: vorhandene Daten laden statt neu via SimPEG generieren
+    if cache_json is not None and os.path.exists(cache_json):
+        with open(cache_json, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        print(f"Datensatz aus JSON-Cache geladen: {cache_json} "
+              f"({len(d['models'])} Proben)")
+        return (np.array(d["models"]), np.array(d["responses"]),
+                np.array(d["radii"]), np.array(d["currents"]))
+
+    import multiprocessing as mp
 
     n_layer = len(thicknesses) + 1  # Rasterschichten + Halbraum
 
@@ -558,6 +574,18 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
              thicknesses=thicknesses,
              times=times)
     print(f"Datensatz gespeichert: {len(all_models)} Proben in {output_file}")
+    if cache_json is not None:
+        os.makedirs(os.path.dirname(cache_json) or ".", exist_ok=True)
+        with open(cache_json, "w", encoding="utf-8") as f:
+            json.dump({
+                "models": all_models.tolist(),
+                "responses": all_responses.tolist(),
+                "radii": all_radii.tolist(),
+                "currents": all_currents.tolist(),
+                "thicknesses": np.asarray(thicknesses).tolist(),
+                "times": np.asarray(times).tolist(),
+            }, f)
+        print(f"Datensatz zusaetzlich als JSON-Cache: {cache_json}")
     return all_models, all_responses, all_radii, all_currents
 
 
@@ -2434,6 +2462,9 @@ def run_pipeline(device="cuda"):
         n_workers=cfg["n_workers"],
         seed=cfg.get("seed", 42),
         output_file=data_file,
+        cache_json=os.path.join(
+            "tdem_results",
+            f"training_data_n{cfg['n_samples']}_s{cfg.get('seed', 42)}.json"),
     )
     print(f"Phase 1 abgeschlossen ({time.time() - t0:.1f}s)")
 
