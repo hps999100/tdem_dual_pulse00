@@ -101,14 +101,10 @@ DEV_CONFIG = {
     "n_times": 25,                           # Zeitkanaele 1e-5 bis 20e-3 s
     "sigma_range": (1e-3, 10.0),             # Leitfaehigkeit S/m (log-uniform)
     "n_workers": None,                       # CPU-Kerne (None = automatisch)
-    # Klassenmischung der Trainingsmodelle (Summe 1.0):
-    # Hintergrund 75 % (keine Floez-Topologie, breite Generalisierung,
-    # verhindert Geisterfloez), Floez 15 % (duenne leitende Zone in
-    # resistivem Rahmen), harte Faelle 10 % (tiefe/schwache Floez,
-    # massive Leitung, extrem resistiv).
-    "background_fraction": 0.75,
-    "floez_fraction": 0.15,
-    "hard_fraction": 0.10,
+    # Reproduzierbarkeit + Data Partitioning:
+    "seed": 42,                              # Seed fuer Datengenerierung
+                                             # und Learning/Val/Test-Split
+    "split": (0.6, 0.2, 0.2),                # Learning / Validation / Testing
     "radius": (10.0, 100.0),                 # Schleifenradius-Bereich in m
                                              # (konditioniert; Skalar = fix)
     "current": (1.0, 20.0),                  # Sendestrom-Bereich in A
@@ -134,6 +130,8 @@ DEV_CONFIG = {
     # Phase 3D: Referenz-Inversion (SimPEG)
     "klassische_inversion": False,           # False = SimPEG-Referenz aus
                                              # (spart Minuten pro Lauf)
+    "n_reference_models": 3,                 # SimPEG nur fuer wenige
+                                             # Testfaelle am Ende (Phase 3E)
     "max_iter_simpeg": 150,                  # Iterationen der klassischen
                                              # Referenz-Inversion; sollte
                                              # bis zum TargetMisfit oder
@@ -156,6 +154,8 @@ FULL_CONFIG = {
     "n_times": 25,
     "sigma_range": (1e-3, 10.0),
     "n_workers": None,
+    "seed": 42,                              # Seed Datengenerierung + Split
+    "split": (0.6, 0.2, 0.2),                # Learning / Validation / Testing
     "radius": (10.0, 100.0),                 # konditioniert (Bereich)
     "current": (1.0, 20.0),
     "radius_test": 20.0,                     # Geometrie fuer die Phase-3-
@@ -194,6 +194,8 @@ FULL_CONFIG = {
     # Phase 3D: Referenz-Inversion (SimPEG)
     "klassische_inversion": True,            # True = Referenz-Inversion mit
                                              # SimPEG im Produktionslauf
+    "n_reference_models": 3,                 # SimPEG nur fuer wenige
+                                             # Testfaelle am Ende (Phase 3E)
     "max_iter_simpeg": 150,                  # s. DEV_CONFIG-Kommentar
 }
 
@@ -375,83 +377,18 @@ def run_1d_tdem_forward(thicknesses, sigma_model, times,
 _WORKER_ARGS = None
 
 
-def _draw_model_class(rng, n_layer=13, sigma_range=(1e-3, 10.0),
-                      background_fraction=0.75,
-                      floez_fraction=0.15,
-                      hard_fraction=0.10):
-    """Zieht ein Trainingsmodell aus der gewichteten Klassenmischung.
-
-    Klassen (Training-Prior, NICHT die Testverteilung):
-      - background (75 %): allgemeiner Untergrund. Alle Schichten
-        unabhaengig log-uniform aus sigma_range - inkl. zufaelliger
-        Kontraste, aber OHNE konstruierte Floez-Topologie. Verhindert
-        Geisterfloez-Uebererkennung im homogenen Untergrund.
-      - floez (15 %): duenne leitende Zone (1-3 Schichten, 0.5-10 S/m)
-        in resistivem Rahmen (1e-3 bis 0.1 S/m), zufaellige Tiefe.
-        Entspricht der make_test_model-Floeze-Signatur.
-      - hard (10 %): Randfaelle an der Aufloesungsgrenze:
-        sehr tiefe Floez (> 2/3 der Tiefenskala), sehr geringer
-        Kontrast (Faktor ~10), oder massiv leitfaehiger Hintergrund
-        (dike-artig, mehrere Schichten 1-10 S/m) und sehr resistive
-        Modelle nahe sigma_min.
-
-    Die drei Fraktionen muessen sich zu 1.0 summieren (assert).
-    Rueckgabe: (sigma_model, class_label) mit class_label in
-    {"background", "floez", "hard"}.
-    """
-    assert abs(background_fraction + floez_fraction + hard_fraction
-               - 1.0) < 1e-9, "Klassenfraktionen muessen 1.0 ergeben"
-    n_finite = n_layer - 1  # endliche Schichten + Halbraum
-    lo = np.log10(sigma_range[0])
-    hi = np.log10(sigma_range[1])
-
-    u = rng.uniform()
-    if u < background_fraction:
-        # --- Hintergrund: alles log-uniform, keine Floez-Topologie ---
-        sigma = 10 ** rng.uniform(lo, hi, n_layer)
-        label = "background"
-    elif u < background_fraction + floez_fraction:
-        # --- Floez: leitende Zone in resistivem Rahmen ---
-        sigma = 10 ** rng.uniform(lo, np.log10(0.1), n_layer)
-        zone_width = rng.integers(1, 4)  # 1-3 Schichten
-        zone_start = rng.integers(0, n_layer)
-        zone_end = min(zone_start + zone_width, n_layer)
-        sigma[zone_start:zone_end] = 10 ** rng.uniform(
-            np.log10(0.5), hi, zone_end - zone_start
-        )
-        label = "floez"
-    else:
-        # --- Harte Faelle: Aufloesungsgrenzen und Extreme ---
-        case = rng.integers(0, 3)
-        if case == 0:
-            # sehr tiefes Floez (unteres Drittel des Rasters)
-            sigma = 10 ** rng.uniform(lo, np.log10(0.1), n_layer)
-            start = int(2 * n_layer / 3)
-            sigma[start:] = 10 ** rng.uniform(np.log10(0.5), hi,
-                                               n_layer - start)
-            # geringer Kontrast mit ~50 % Wahrscheinlichkeit
-            if rng.uniform() < 0.5:
-                sigma[start:] *= 10 ** rng.uniform(-0.5, 0.0,
-                                                    n_layer - start)
-        elif case == 1:
-            # massiv leitfaehiger Hintergrund (dike-artig)
-            sigma = 10 ** rng.uniform(np.log10(0.1), hi, n_layer)
-        else:
-            # sehr resistives Modell nahe sigma_min
-            sigma = 10 ** rng.uniform(lo, lo + 0.5, n_layer)
-        label = "hard"
-    return sigma, label
-
-
 def _forward_worker(args):
     """Berechnet einen Block von Vorwaertsmodellierungen in einem Worker-Prozess.
 
     Wird von multiprocessing.Pool aufgerufen; alle noetigen Parameter
     kommen ueber args (Global _WORKER_ARGS wird von jedem Worker gesetzt).
 
-    radius_range/current_range: wenn als Bereich (min, max) gegeben,
-    wird JE PROBE ein Radius/Strom log-uniform gezogen (parametrisiertes
-    Surrogate); bei einem Skalar bleibt der Wert fix.
+    Trainingsmodelle: NUR zufaelliger Untergrund - alle Schichten
+    unabhaengig log-uniform aus sigma_range (generate_random_1d_model).
+
+    radius/current: wenn als Bereich (min, max) gegeben, wird JE PROBE
+    ein Radius/Strom log-uniform gezogen (parametrisiertes Surrogate);
+    bei einem Skalar bleibt der Wert fix.
     """
     import numpy as _np
 
@@ -459,17 +396,7 @@ def _forward_worker(args):
     if _WORKER_ARGS is None:
         raise RuntimeError("Worker-Argumente nicht initialisiert")
     (thicknesses, times, src_location, rx_location,
-     sigma_range, radius_arg, current_arg, n_layer, block_size,
-     fractions) = _WORKER_ARGS
-    background_fraction, floez_fraction, hard_fraction = fractions
-
-    def _draw_model_class_local(rng):
-        return _draw_model_class(
-            rng, n_layer=n_layer, sigma_range=sigma_range,
-            background_fraction=background_fraction,
-            floez_fraction=floez_fraction,
-            hard_fraction=hard_fraction,
-        )
+     sigma_range, radius_arg, current_arg, n_layer, block_size) = _WORKER_ARGS
 
     def _draw(param, rng):
         """Skalar -> fix; Tupel -> log-uniform aus dem Bereich."""
@@ -485,9 +412,8 @@ def _forward_worker(args):
     responses_block = []
     radii_block = []
     currents_block = []
-    classes_block = []
     for _ in range(block_size):
-        sigma_model, model_class = _draw_model_class_local(rng)
+        sigma_model = generate_random_1d_model(n_layer, sigma_range)
         radius = _draw(radius_arg, rng)
         current = _draw(current_arg, rng)
         try:
@@ -501,10 +427,9 @@ def _forward_worker(args):
                 responses_block.append(dpred)
                 radii_block.append(radius)
                 currents_block.append(current)
-                classes_block.append(model_class)
         except Exception:
             continue
-    return models_block, responses_block, radii_block, currents_block, classes_block
+    return models_block, responses_block, radii_block, currents_block
 
 
 def _init_worker(worker_args):
@@ -517,35 +442,31 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
                                thicknesses,
                                sigma_range=(1e-3, 10.0),
                                radius=20.0, current=5.0,
-                               n_workers=None,
-                               fractions=(0.75, 0.15, 0.10),
+                               n_workers=None, seed=42,
                                output_file="tdem_1d_training_data.npz"):
     """Generiert einen 1D-Trainingsdatensatz auf festem Raster (multi-core).
 
+    Trainingsmodelle: NUR zufaelliger Untergrund - jede Schicht unabhaengig
+    log-uniform aus sigma_range (z. B. 0.001-10 S/m).
+
     Parameter:
-        n_samples: Anzahl der Trainingsproben
+        n_samples: Anzahl der Proben
         times: Zeitkanaele
         src_location: Quellposition
         rx_location: Empfaengerposition
         thicknesses: Feste Schichtdicken aus make_fixed_layer_mesh
         sigma_range: (min, max) Leitfaehigkeit in S/m (log-uniform)
-        radius: Schleifenradius in m — Skalar (fix) ODER (min, max)
-            fuer log-uniform gezogene Radien (parametrisiertes
-            Surrogate)
-        current: Sendestrom in A — Skalar ODER (min, max)
+        radius: Schleifenradius in m - Skalar (fix) ODER (min, max) fuer
+            log-uniform je Probe (parametrisiertes Surrogate)
+        current: Sendestrom in A - Skalar ODER (min, max)
         n_workers: Anzahl CPU-Kerne (None = automatisch, max. logische Kerne)
-        fractions: (background, floez, hard) Klassenmischung der
-            Trainingsmodelle; Summe 1.0. background = allgemeiner
-            Untergrund (keine Floez-Topologie), floez = duenne
-            leitende Zone in resistivem Rahmen, hard = Randfaelle
-            (tiefe/schwache Floez, massive Leitung, extrem resistiv)
+        seed: Seed fuer die reproduzierbare Datengenerierung
         output_file: Dateiname fuer Speicherung
 
     Rueckgabe:
-        models, responses, radii, currents: Arrays; radii/currents
-        enthalten den je Probe verwendeten Radius/Strom (bei fester
-        Konfiguration konstante Arrays).
-        Speichert zusaetzlich alles als .npz-Datei
+        models, responses, radii, currents: Arrays; radii/currents enthalten
+        den je Probe verwendeten Radius/Strom (bei fester Konfiguration
+        konstante Arrays). Speichert zusaetzlich alles als .npz-Datei
     """
     import multiprocessing as mp
     import os
@@ -561,16 +482,14 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
     actual_blocks = int(np.ceil(n_samples / block_size))
 
     worker_args = (thicknesses, times, src_location, rx_location,
-                   sigma_range, radius, current, n_layer, block_size,
-                   fractions)
+                   sigma_range, radius, current, n_layer, block_size)
 
-    seeds = np.random.SeedSequence(42).spawn(actual_blocks)
-    block_args = [(i, int(seed.generate_state(1)[0])) for i, seed
-                  in enumerate(seeds)]
+    seeds = np.random.SeedSequence(seed).spawn(actual_blocks)
+    block_args = [(i, int(s.generate_state(1)[0])) for i, s in enumerate(seeds)]
 
-    print(f"Datengenerierung: {n_samples} Proben auf "
-          f"{n_workers} Worker-Prozessen "
-          f"({actual_blocks} Bloecke)")
+    print(f"Datengenerierung: {n_samples} Proben (nur zufaelliger Untergrund "
+          f"{sigma_range[0]}-{sigma_range[1]} S/m, seed={seed}) auf "
+          f"{n_workers} Worker-Prozessen ({actual_blocks} Bloecke)")
 
     if n_workers <= 1:
         _init_worker(worker_args)
@@ -588,33 +507,23 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
     all_responses = []
     all_radii = []
     all_currents = []
-    all_classes = []
-    class_counts = {"background": 0, "floez": 0, "hard": 0}
-    for models_block, responses_block, radii_block, currents_block, \
-            classes_block in results:
+    for models_block, responses_block, radii_block, currents_block in results:
         all_models.extend(models_block)
         all_responses.extend(responses_block)
         all_radii.extend(radii_block)
         all_currents.extend(currents_block)
-        all_classes.extend(classes_block)
-        for c in classes_block:
-            class_counts[c] += 1
 
     # Auf Zielanzahl kuerzen (Bloecke koennen mehr liefern)
     all_models = np.array(all_models[:n_samples])
     all_responses = np.array(all_responses[:n_samples])
     all_radii = np.array(all_radii[:n_samples])
     all_currents = np.array(all_currents[:n_samples])
-    all_classes = all_classes[:n_samples]
-
-    print(f"Klassenmischung (vor Kuerzung): {class_counts}")
 
     np.savez(output_file,
              models=all_models,
              responses=all_responses,
              radii=all_radii,
              currents=all_currents,
-             classes=np.array(all_classes),
              thicknesses=thicknesses,
              times=times)
     print(f"Datensatz gespeichert: {len(all_models)} Proben in {output_file}")
@@ -766,47 +675,36 @@ def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
                          epochs=200, batch_size=64, lr=1e-3, device="cuda",
                          hidden_dims=[256, 512, 512, 256],
                          radii=None, currents=None,
+                         seed=42, split=(0.6, 0.2, 0.2),
                          resume_file=None,
                          checkpoint_every=25,
                          checkpoint_file="tdem_surrogate_checkpoint.pth"):
-    """Trainiert das 1D-Surrogate-MLP.
+    """Trainiert das 1D-Surrogate-MLP mit Data Partitioning.
 
     Parameter:
-        models: Trainingsmodelle (n_samples, n_model_params)
-        responses: Trainingsantworten (n_samples, n_time_channels)
-        n_model_params: Anzahl der Modellparameter
-        n_time_channels: Anzahl der Zeitkanaele
-        epochs: Anzahl der Trainingsepochen
-        batch_size: Batch-Groesse
-        lr: Lernrate
-        device: "cuda" oder "cpu"
-        hidden_dims: Liste der verdeckten Schichtgroessen
-        radii, currents: Optional (n_samples,) Arrays mit je Probe
-            verwendetem Schleifenradius/Sendestrom. Werden sie
-            uebergeben, lernt das Netz sie als zusaetzliche
-            Konditionierungseingaben (parametrisiertes Surrogate);
-            andernfalls bleibt das Verhalten wie vorher (n_cond=0
-            aus Sicht der Daten; das Netz behaelt 2 Reserve-Eingaben
-            nur bei radii/currents).
-        resume_file: Optionaler Pfad zu einem Checkpoint (.pth); das Training
-            wird dann mit gespeicherten Gewichten, Optimizer- und
-            Scheduler-Zustand fortgesetzt
-        checkpoint_every: Alle N Epochen wird ein Checkpoint gespeichert
-        checkpoint_file: Dateiname fuer die Checkpoints
+        models: Modelle (n_samples, n_model_params), linearer Raum
+        responses: Antworten (n_samples, n_time_channels), linearer Raum
+        n_model_params, n_time_channels: Dimensionen
+        epochs, batch_size, lr, device, hidden_dims: wie bisher
+        radii, currents: Optional (n_samples,) Arrays - Konditionierung
+            (parametrisiertes Surrogate)
+        seed: Seed fuer den reproduzierbaren Learning/Val/Test-Split
+        split: (f_learn, f_val, f_test), Summe 1.0, z. B. (0.6, 0.2, 0.2)
+        resume_file, checkpoint_every, checkpoint_file: wie bisher
 
     Rueckgabe:
-        model: Trainiertes Surrogate-Modell
-        train_losses: Verlustverlauf
-        norm_stats: Normalisierungsparameter (mu/std fuer Eingang und
-            Ziel; bei Konditionierung um mu/std fuer log10(radius)
-            und log10(current) als zusaetzliche Spalten erweitert,
-            Keys "mu_cond"/"std_cond")
+        model, train_losses, norm_stats, metrics
+        metrics enthaelt val_losses, best_epoch/best_val_loss (Best-Epoch
+        nach Validation) und RMSE (log10-Raum) auf Learning-, Validation-
+        und Testset - das Test-RMSE ist der echte Hold-out-Wert.
     """
+    import copy
+
     conditioned = radii is not None and currents is not None
     if conditioned:
         # Eingabematrix im LINEAREN Raum: sigma | radius | current.
-        # TDEMDataset wendet selbst log10 an (siehe Klasse) - auch auf
-        # die Konditionierungsspalten, was genau gewuenscht ist.
+        # TDEMDataset wendet selbst log10 an - auch auf die
+        # Konditionierungsspalten, was genau gewuenscht ist.
         x_raw = np.hstack([
             models,
             np.asarray(radii, dtype=np.float64)[:, None],
@@ -832,13 +730,27 @@ def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
             "mu_y": dataset.mu_y, "std_y": dataset.std_y,
         }
 
-    # Kompletten Datensatz als Tensoren auf die GPU legen.
-    # Der Datensatz (n_samples x Dimensionen) ist klein genug fuer den VRAM;
-    # das ist deutlich schneller als ein DataLoader mit einzelnen Items
-    # (besonders auf Windows, wo Worker-Prozesse teuer sind).
+    # Kompletten Datensatz als Tensoren auf die GPU legen (klein genug).
     x_all = torch.FloatTensor(dataset.x).to(device)
     y_all = torch.FloatTensor(dataset.y).to(device)
     n_total = x_all.shape[0]
+
+    # --- Data Partitioning: Learning / Validation / Testing ---
+    f_learn, f_val, f_test = split
+    assert abs(f_learn + f_val + f_test - 1.0) < 1e-9, \
+        "split muss sich zu 1.0 summieren"
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_total)
+    n_learn = int(f_learn * n_total)
+    n_val = int(f_val * n_total)
+    idx_learn = torch.as_tensor(perm[:n_learn], device=device)
+    idx_val = torch.as_tensor(perm[n_learn:n_learn + n_val], device=device)
+    idx_test = torch.as_tensor(perm[n_learn + n_val:], device=device)
+    x_learn, y_learn = x_all[idx_learn], y_all[idx_learn]
+    x_val, y_val = x_all[idx_val], y_all[idx_val]
+    x_test, y_test = x_all[idx_test], y_all[idx_test]
+    print(f"Split (seed={seed}): learning {len(idx_learn)} / "
+          f"validation {len(idx_val)} / testing {len(idx_test)}")
 
     model = TDEMSurrogateMLP(n_model_params, n_time_channels,
                              hidden_dims=hidden_dims,
@@ -850,10 +762,13 @@ def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
     criterion = nn.MSELoss()
 
     # Mixed Precision fuer VRAM-Ersparnis
-    # torch.amp ist die aktuelle API (torch.cuda.amp ist deprecated)
     scaler = GradScaler("cuda")
 
     train_losses = []
+    val_losses = []
+    best_val_loss = float("inf")
+    best_epoch = -1
+    best_state = None
     model.train()
 
     # Fortsetzen eines abgebrochenen Trainings
@@ -869,20 +784,18 @@ def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
 
     for epoch in range(start_epoch, epochs):
         epoch_loss = 0.0
-        # Zufaellige Batch-Indizes direkt auf der GPU ziehen
-        perm = torch.randperm(n_total, device=device)
-        n_batches = (n_total + batch_size - 1) // batch_size
+        # Zufaellige Batch-Indizes auf dem LEARNING-Split
+        perm_b = torch.randperm(len(idx_learn), device=device)
+        n_batches = (len(idx_learn) + batch_size - 1) // batch_size
         for batch_idx in range(n_batches):
-            idx = perm[batch_idx * batch_size:(batch_idx + 1) * batch_size]
-            model_input = x_all[idx]
-            target = y_all[idx]
+            idx = perm_b[batch_idx * batch_size:(batch_idx + 1) * batch_size]
+            model_input = x_learn[idx]
+            target = y_learn[idx]
 
             optimizer.zero_grad()
-
             with autocast("cuda"):
                 prediction = model(model_input)
                 loss = criterion(prediction, target)
-
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
@@ -892,8 +805,23 @@ def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
         avg_loss = epoch_loss / n_batches
         train_losses.append(avg_loss)
 
+        # Validation-Loss auf dem Hold-out-Validation-Split
+        # (Best-Epoch-Auswahl; kein Training auf diesen Daten)
+        model.eval()
+        with torch.no_grad():
+            with autocast("cuda"):
+                val_loss = criterion(model(x_val), y_val).item() \
+                    if len(idx_val) > 0 else float("nan")
+        model.train()
+        val_losses.append(val_loss)
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_epoch = epoch
+            best_state = copy.deepcopy(model.state_dict())
+
         if (epoch + 1) % 10 == 0:
             print(f"Epoch {epoch+1}/{epochs} - Loss: {avg_loss:.6e} - "
+                  f"Val: {val_loss:.6e} - "
                   f"LR: {scheduler.get_last_lr()[0]:.2e}")
 
         # Periodischer Checkpoint (Absturzsicherung, Fortsetzen moeglich)
@@ -901,11 +829,45 @@ def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
             save_checkpoint(model, optimizer, scheduler, epoch,
                             train_losses, checkpoint_file)
 
+    # Bestes Modell nach Validation-Loss laden
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    # --- RMSE (log10-Raum) je Partition; Testset = echter Hold-out-Wert ---
+    def _rmse_log10(x_part, idx_part):
+        model.eval()
+        with torch.no_grad():
+            with autocast("cuda"):
+                pred = model(x_part)
+        pred_log = (pred.cpu().numpy() * norm_stats["std_y"]
+                    + norm_stats["mu_y"])
+        true_log = np.log10(
+            np.abs(responses[idx_part.cpu().numpy()]) + 1e-30)
+        return float(np.sqrt(np.mean((pred_log - true_log) ** 2)))
+
+    metrics = {
+        "seed": seed,
+        "split": [f_learn, f_val, f_test],
+        "n_learn": int(len(idx_learn)),
+        "n_val": int(len(idx_val)),
+        "n_test": int(len(idx_test)),
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val_loss,
+        "val_losses": val_losses,
+        "train_rmse_log10": _rmse_log10(x_learn, idx_learn),
+        "val_rmse_log10": _rmse_log10(x_val, idx_val),
+        "test_rmse_log10": _rmse_log10(x_test, idx_test),
+    }
+    print(f"RMSE log10: learning {metrics['train_rmse_log10']:.4f} | "
+          f"validation {metrics['val_rmse_log10']:.4f} | "
+          f"testing {metrics['test_rmse_log10']:.4f} "
+          f"(best epoch {best_epoch + 1})")
+
     # Normalisierungsparameter zusammen mit Checkpoint speichern
     torch.save(norm_stats, os.path.join(
         os.path.dirname(checkpoint_file), "norm_stats.pth"))
 
-    return model, train_losses, norm_stats
+    return model, train_losses, norm_stats, metrics
 
 
 # =============================================================================
@@ -1786,17 +1748,17 @@ def run_sensitivity_suite(device="cuda", output_prefix="sensitivity",
         sigma_range=cfg["sigma_range"],
         radius=cfg["radius"], current=cfg["current"],
         n_workers=cfg["n_workers"],
-        fractions=(cfg.get("background_fraction", 0.75),
-                   cfg.get("floez_fraction", 0.15),
-                   cfg.get("hard_fraction", 0.10)),
+        seed=cfg.get("seed", 42),
     )
-    model, _, norm_stats = train_surrogate_mlp(
+    model, _, norm_stats, _metrics = train_surrogate_mlp(
         models=models, responses=responses,
         n_model_params=n_layer, n_time_channels=cfg["n_times"],
         epochs=cfg["epochs"], batch_size=cfg["batch_size"],
         lr=cfg["lr"], device=device,
         hidden_dims=cfg["hidden_dims"],
         radii=radii, currents=currents,
+        seed=cfg.get("seed", 42),
+        split=tuple(cfg.get("split", (0.6, 0.2, 0.2))),
     )
     base_m, base_ns = model, norm_stats
 
@@ -3076,9 +3038,7 @@ def run_pipeline(device="cuda"):
         radius=cfg["radius"],                 # Tupel = konditioniert, Skalar = fix
         current=cfg["current"],
         n_workers=cfg["n_workers"],
-        fractions=(cfg.get("background_fraction", 0.75),
-                   cfg.get("floez_fraction", 0.15),
-                   cfg.get("hard_fraction", 0.10)),
+        seed=cfg.get("seed", 42),
         output_file=data_file,
     )
     print(f"Phase 1 abgeschlossen ({time.time() - t0:.1f}s)")
@@ -3093,7 +3053,7 @@ def run_pipeline(device="cuda"):
     n_model_params = models.shape[1]
     n_time_channels = len(times)
 
-    model, losses, norm_stats = train_surrogate_mlp(
+    model, losses, norm_stats, metrics = train_surrogate_mlp(
         models=models,
         responses=responses,
         n_model_params=n_model_params,
@@ -3104,6 +3064,8 @@ def run_pipeline(device="cuda"):
         device=device,
         hidden_dims=cfg["hidden_dims"],
         radii=radii, currents=currents,   # konditioniert, falls vorhanden
+        seed=cfg.get("seed", 42),
+        split=tuple(cfg.get("split", (0.6, 0.2, 0.2))),
         # Zum Fortsetzen eines Trainings Checkpoint-Datei angeben:
         # resume_file=os.path.join("tdem_results", "<lauf-id>",
         #                          "tdem_surrogate_checkpoint.pth"),
@@ -3117,49 +3079,16 @@ def run_pipeline(device="cuda"):
     torch.save(model.state_dict(),
                os.path.join(run_dir, "surrogate_mlp_final.pth"))
 
-    # --- Surrogate-Qualitaet evaluieren ---
-    # Faustregel: RMSE (log10-Raum) < 0.05 = brauchbar fuer Inversion
-    # (bei konditioniertem Surrogate muessen radius/current-Spalten
-    #  angehaengt werden - das Netz hat 15 Eingaben, nicht 13)
-    model.eval()
-    with torch.no_grad():
-        x_np = (np.log10(models) - norm_stats["mu_x"]) / norm_stats["std_x"]
-        if radii is not None and currents is not None:
-            cond_np = (
-                (np.log10(np.stack([radii, currents], axis=1))
-                 - norm_stats["mu_cond"]) / norm_stats["std_cond"]
-            )
-            x_np = np.hstack([x_np, cond_np])
-        x = torch.FloatTensor(x_np).to(device)
-        pred_log = (model(x).cpu().numpy() * norm_stats["std_y"]
-                    + norm_stats["mu_y"])
-        true = np.log10(np.abs(responses) + 1e-30)
-    rmse = np.sqrt(np.mean((pred_log - true) ** 2))
-    print(f"  Surrogate-RMSE (log10-Raum): {rmse:.4f} "
+    # --- Surrogate-Qualitaet: RMSE je Partition (Testset = Hold-out) ---
+    # Faustregel: Test-RMSE (log10-Raum) < 0.05 = brauchbar fuer Inversion
+    rmse = metrics["test_rmse_log10"]
+    print(f"  Split {metrics['split']} (learn/val/test = "
+          f"{metrics['n_learn']}/{metrics['n_val']}/{metrics['n_test']}, "
+          f"seed={metrics['seed']}), best epoch {metrics['best_epoch'] + 1}")
+    print(f"  RMSE log10: learning {metrics['train_rmse_log10']:.4f} | "
+          f"validation {metrics['val_rmse_log10']:.4f} | "
+          f"test {rmse:.4f} "
           f"{'(OK)' if rmse < 0.05 else '(zu hoch - Parameter erhoehen!)'}")
-
-    # --- RMSE je Modellklasse (Trainingsmischung diagnosizierbar) ---
-    # Der Gesamtmittel verschluckt, ob Anstiege aus der harten Klasse
-    # kommen (erwartbar) oder aus Floez-Schwaechen (kritisch).
-    # Klassenlabels liegen seit der Mischungs-Generierung im npz.
-    rmse_by_class = {}
-    try:
-        classes = data["classes"] if "classes" in data else None
-        if classes is not None:
-            classes = np.array(classes, dtype=object)
-            for cls in ["background", "floez", "hard"]:
-                mask = classes == cls
-                if mask.any():
-                    rmse_c = float(np.sqrt(
-                        np.mean((pred_log[mask] - true[mask]) ** 2)))
-                    rmse_by_class[cls] = rmse_c
-                    print(f"    RMSE {cls:12s}: {rmse_c:.4f} "
-                          f"(n={int(mask.sum())})")
-            # Erwartung: background am niedrigsten, hard am hoechsten;
-            # floez sollte unter dem Gesamtwert bleiben, sonst
-            # ist die Spezialisierung geschaedigt.
-    except Exception as e:
-        print(f"  (Klassen-RMSE nicht verfuegbar: {e})")
 
     # --- Phase 3: Inversion ---
     print(f"\n--- Phase 3: Inversion ({cfg['n_iterations']} Iterationen) ---")
@@ -3216,7 +3145,7 @@ def run_pipeline(device="cuda"):
         "mode": "DEV" if DEV_MODE else "FULL",
         "config": cfg,
         "surrogate_rmse_log10": rmse,
-        "surrogate_rmse_by_class": rmse_by_class,
+        "surrogate_metrics": metrics,
         "final_train_loss": losses[-1],
         "turnoff": {k: float(v) for k, v in t_off.items()},
         "true_model": true_model.tolist(),
@@ -3358,6 +3287,7 @@ def run_pipeline(device="cuda"):
             current=cfg.get("current_test", 5.0),
             device=device,
             output_file=os.path.join(run_dir, "reference_inversion.json"),
+            n_reference_models=cfg.get("n_reference_models", 3),
             max_iter_simpeg=cfg.get("max_iter_simpeg", 150),
             plot=True,  # Modell-/Datenvergleich + Floezverfolgung je Modell
         )
