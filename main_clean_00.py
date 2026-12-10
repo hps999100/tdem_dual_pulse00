@@ -2489,12 +2489,9 @@ def run_pipeline(device="cuda"):
     print(f"Phase 1 abgeschlossen ({time.time() - t0:.1f}s)")
 
     # --- Phase 2: Surrogate trainieren ---
+    # (models/responses/radii/currents kommen direkt aus Phase 1 - auch wenn
+    #  sie aus dem JSON-Cache geladen wurden, liegt hier keine .npz vor)
     print(f"\n--- Phase 2: Surrogate-Training ({cfg['epochs']} Epochen) ---")
-    data = np.load(data_file, allow_pickle=True)
-    models = data["models"]
-    responses = data["responses"]
-    radii = data["radii"] if "radii" in data else None
-    currents = data["currents"] if "currents" in data else None
     n_model_params = models.shape[1]
     n_time_channels = len(times)
 
