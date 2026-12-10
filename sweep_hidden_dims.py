@@ -23,6 +23,18 @@ import time
 
 import numpy as np
 import torch
+import sys
+
+# main_clean_00 muss aus DEM Repo kommen, nicht aus einem anderen Ordner
+# (sonst laedt Python evtl. eine alte Kopie). Entweder:
+#   1) REPO_DIR auf den absoluten Pfad des geklonten Repos setzen, falls das
+#      Skript woanders liegt, ODER
+#   2) das Skript direkt im Repo-Ordner liegen lassen/ausfuehren.
+REPO_DIR = None  # z. B. r"C:\Users\tonih\github\tdem_dual_pulse00"
+if REPO_DIR:
+    sys.path.insert(0, REPO_DIR)
+else:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import main_clean_00 as m
 
