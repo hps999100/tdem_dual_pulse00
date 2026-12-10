@@ -1508,7 +1508,7 @@ def plot_results(true_model, true_thicknesses, inverted_model,
                  inverted_thicknesses,
                  observed_data, surrogate_prediction, times,
                  train_losses=None, rmse=None,
-                 output_prefix="tdem"):
+                 output_prefix="tdem", meta=None):
     """Erstellt Vergleichsgrafiken fuer Berichte.
 
     Erzeugt drei Abbildungen in einer Figur:
@@ -1528,6 +1528,9 @@ def plot_results(true_model, true_thicknesses, inverted_model,
         train_losses: Verlustverlauf (optional, None = Plot wird ausgelassen)
         rmse: Surrogate-RMSE im log10-Raum (optional, fuer Titel)
         output_prefix: Dateinamen-Praefix fuer PNG/PDF
+        meta: optionales dict mit Eingangsdaten (z. B. Strom, Loop-Radius,
+            Totzeit, Kanaele, Rauschen, seed/split) - wird als Textbox in den
+            Modellvergleich-Panel geschrieben
     """
     n_panels = 3 if train_losses is not None else 2
     fig, axes = plt.subplots(1, n_panels, figsize=(6 * n_panels, 5))
@@ -1568,6 +1571,12 @@ def plot_results(true_model, true_thicknesses, inverted_model,
     ax.invert_yaxis()
     ax.legend()
     ax.grid(True, alpha=0.3)
+    if meta:
+        meta_txt = "Eingangsdaten:\n" + "\n".join(
+            f"  {k}: {v}" for k, v in meta.items())
+        ax.text(0.03, 0.03, meta_txt, transform=ax.transAxes, fontsize=7.5,
+                va="bottom", ha="left",
+                bbox=dict(boxstyle="round", fc="white", ec="gray", alpha=0.85))
     panel += 1
 
     # --- (3) Datenvergleich: gemessen vs. vorhergesagt ---
@@ -2741,6 +2750,21 @@ def run_pipeline(device="cuda"):
         train_losses=losses,
         rmse=rmse,
         output_prefix=os.path.join(run_dir, "tdem_dev"),
+        meta={
+            "Geometrie": f"Zentralschleife, src=rx=[0,0,0.5] m, "
+                         f"R={cfg.get('radius_test')} m, I={cfg.get('current_test')} A",
+            "Totzeit": f"t_excl={t_off['t_excl']*1e6:.1f} us "
+                       f"(Kanaele darunter ausgeschlossen)",
+            "Zeitkanaele": f"{len(times)} log., {times[0]*1e6:.1f} us bis "
+                           f"{times[-1]*1e3:.2f} ms",
+            "Rauschen": f"benchmark_noise={cfg.get('benchmark_noise')}, "
+                        f"n_stacks={cfg.get('n_stacks')} (FGM3D/75, 20 pT/sqrt(Hz))",
+            "Seed/Split": f"seed={cfg.get('seed')}, split={cfg.get('split')}",
+            "Testmodell": "tiefes Floez "
+                          f"z_top={cfg.get('test_floez_z_top')} m, "
+                          f"t={cfg.get('test_floez_thickness')} m, "
+                          f"sigma={cfg.get('test_floez_sigma')} S/m",
+        },
     )
 
     # --- Vergleich ---
