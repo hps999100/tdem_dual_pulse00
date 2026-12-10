@@ -191,13 +191,6 @@ FULL_CONFIG = {
                                              # Berichtslaeufe mit Unsicherheits-
                                              # band (ens_median/p16/p84)
 
-    # Phase 3C: Profil-Test
-    "n_stations": 10,                        # Stationen je Einfallswinkel
-                                             # (jede Station = 1 Inversion;
-                                             # mit KLASSISCHE_INVERSION=True
-                                             # zusaetzlich ~30-60 s SimPEG
-                                             # je Station!)
-    "station_spacing": 5.0,                  # Stationsabstand in m
     "n_iterations": 500,
     "inv_lr": 0.05,
     "reg_weight": 0.001,                     # Tikhonov-Gewicht
@@ -1716,598 +1709,6 @@ def compute_noise_dt(times, n_stacks=32, noise_density_pt=20.0,
     return sigma_b / gate
 
 
-def run_multi_test(model, norm_stats, thicknesses, times,
-                   src_location, rx_location, radius, current,
-                   device="cuda", n_tests=20, seed_start=100,
-                   n_iterations=500, lr=0.05, regularization_weight=0.002,
-                   noise=True, n_stacks=32, output_file=None,
-                   n_restarts=1, n_background_tests=100,
-                   plot_file=None):
-    """Mehrfach-Test: n_tests Flöz- + n_background_tests Hintergrundmodelle.
-
-    fuer jedes Testmodell:
-        1. make_test_model mit eigenem Seed (Tiefen-/Leitfaehigkeitsvarianz)
-        1b. zusaetzlich n_background_tests Hintergrundmodelle
-            (make_background_model, OHNE Zone) - Geisterfloez-Diagnose:
-            hier ist ein "Treffer" des invertierten Peaks ein
-            FEHLALARM (false positive) und wird separat gezaehlt.
-        2. Synthetische Daten + FGM3D/75-Rauschen
-        3. Inversion
-        4. Automatische Auswertung (Zonen-Lokalisierung, Kontrast)
-
-    Rueckgabe:
-        Zusammenfassungsdict, zusätzlich als JSON gespeichert
-    """
-    inverter = SurrogateInversion(model, times, device=device,
-                                  norm_stats=norm_stats,
-                                  radius=radius, current=current)
-    n_layer = len(thicknesses) + 1
-    boundaries = np.concatenate(([0.0], np.cumsum(thicknesses)))
-
-    results = []
-    # Hintergrundmodelle zuerst (eigene Seed-Serie, keine Kollision
-    # mit den Floez-Seeds der Referenz-Inversion)
-    for k in range(n_background_tests):
-        seed = seed_start + 500 + k
-        true_model = make_background_model(thicknesses, seed=seed)
-
-        field_data = run_1d_tdem_forward(
-            thicknesses, true_model, times,
-            src_location, rx_location, radius=radius, current=current,
-        )
-        if noise:
-            field_data = add_receiver_noise(
-                field_data, times, n_stacks=n_stacks, seed=seed + 10000
-            )
-            noise_dt = compute_noise_dt(times, n_stacks=n_stacks)
-        else:
-            noise_dt = None
-
-        initial_model = np.array([1e-2] * n_layer)
-        inv_model = inverter.invert(
-            observed_data=field_data,
-            initial_model=initial_model,
-            n_iterations=n_iterations,
-            lr=lr,
-            regularization_weight=regularization_weight,
-            noise_dt=noise_dt,
-            verbose=False,
-            n_restarts=n_restarts, seed=seed,
-        )
-        peak_layer = int(np.argmax(inv_model))
-        peak_sigma = float(inv_model[peak_layer])
-        # Rekonstruktionsgüte: Median-Faktor über das Gesamtraster
-        log_err = np.abs(np.log10(inv_model) - np.log10(true_model))
-        median_factor = float(10 ** np.median(log_err))
-        # Geisterfloez: leitfaehiger Peak OHNE wahre Zone.
-        # Fehlalarm, wenn invertierter Peak deutlich ueber dem
-        # wahren Hintergrundmaximum liegt (Faktor 5).
-        true_max = float(np.max(true_model))
-        false_positive = peak_sigma > 5.0 * true_max
-
-        results.append({
-            "seed": seed,
-            "model_class": "background",
-            "true_peak_sigma": true_max,
-            "inv_peak_layer": peak_layer,
-            "inv_peak_depth_m": float(boundaries[peak_layer])
-            if peak_layer < len(boundaries) else float(boundaries[-1]),
-            "inv_peak_sigma": peak_sigma,
-            "median_log_err": float(np.median(log_err)),
-            "median_factor": median_factor,
-            "inv_model": inv_model.tolist(),
-            "ghost_floez_false_positive": bool(false_positive),
-        })
-        # Fortschrittsanzeige nur jeden 10. (bei 100 Modellen)
-        if (k + 1) % 10 == 0 or k == n_background_tests - 1:
-            print(f"BG {k+1}/{n_background_tests}: Median-Faktor "
-                  f"{median_factor:.2f} "
-                  f"({'GEIST' if false_positive else 'ok'})")
-
-    for k in range(n_tests):
-        seed = seed_start + k
-        true_model = make_test_model(thicknesses, seed=seed)
-
-        # Zone(n) im wahren Modell identifizieren (Schichten > 1 S/m)
-        zone_mask = true_model > 1.0
-        zone_layers = np.where(zone_mask)[0]
-        zone_depth = boundaries[zone_layers[0]] if zone_mask.any() \
-            else None
-
-        # Synthetische Daten + optional Rauschen
-        field_data = run_1d_tdem_forward(
-            thicknesses, true_model, times,
-            src_location, rx_location, radius=radius, current=current,
-        )
-        if noise:
-            field_data = add_receiver_noise(
-                field_data, times, n_stacks=n_stacks, seed=seed + 10000
-            )
-            # Kanalgewichte aus demselben Rauschmodell (Chi-Quadrat-Misfit)
-            noise_dt = compute_noise_dt(times, n_stacks=n_stacks)
-        else:
-            noise_dt = None
-
-        # Inversion (Startmodell: widerstaendiger Halbraum)
-        # Multi-Start: n_restarts-1 zusaetzliche Zufallsstartmodelle;
-        # bestes Modell nach Misfit, Ensemble fuer Unsicherheit.
-        initial_model = np.array([1e-2] * n_layer)
-        inv_model = inverter.invert(
-            observed_data=field_data,
-            initial_model=initial_model,
-            n_iterations=n_iterations,
-            lr=lr,
-            regularization_weight=regularization_weight,
-            noise_dt=noise_dt,
-            verbose=False,
-            n_restarts=n_restarts, seed=seed,
-        )
-        ens = inverter.last_ensemble
-        ens_median = np.median(ens, axis=0)
-        ens_p16 = np.percentile(ens, 16, axis=0)
-        ens_p84 = np.percentile(ens, 84, axis=0)
-
-        # Auswertung: Leitfaehigkeitsmaximum = lokalisierte Zone
-        peak_layer = int(np.argmax(inv_model))
-        peak_depth = boundaries[peak_layer] if peak_layer < len(boundaries) \
-            else boundaries[-1]
-        peak_sigma = inv_model[peak_layer]
-
-        # Treffer: globales Kriterium (Peak vs. Peak)
-        true_peak_layer = int(np.argmax(true_model))
-        hit_global = abs(peak_layer - true_peak_layer) <= 1
-        # any-zone-Kriterium: irgendeine wahre Zone getroffen?
-        hit_any = bool(any(
-            abs(peak_layer - zl) <= 1 for zl in zone_layers
-        ))
-
-        # --- Rekonstruktionsgüte über das GESAMTE Profil (Hauptkennzahl,
-        # seit Umstellung des Projektkriteriums auf Untergrundtreue) ---
-        # Median-Log-Fehler = symmetrischer Faktorfehler über alle
-        # Schichten; 10**Wert = typische Abweichung als Faktor.
-        log_err = np.abs(np.log10(inv_model) - np.log10(true_model))
-        median_factor = float(10 ** np.median(log_err))
-
-        results.append({
-            "seed": seed,
-            "model_class": "floez",
-            "true_zone_layers": zone_layers.tolist(),
-            "true_zone_depth_m": zone_depth,
-            "true_peak_sigma": float(true_model[true_peak_layer]),
-            "inv_peak_layer": peak_layer,
-            "inv_peak_depth_m": float(peak_depth),
-            "inv_peak_sigma": float(peak_sigma),
-            "hit_within_1_layer": bool(hit_global),
-            "hit_any_zone": hit_any,
-            # Hauptkennzahl Rekonstruktion (Profil über alle Schichten)
-            "median_log_err": float(np.median(log_err)),
-            "median_factor": median_factor,
-            "inv_model": inv_model.tolist(),
-            # Ensemble-Streuung der Peak-Leitfaehigkeit (1-Sigma-Band
-            # aus P16/P84) als Unsicherheitsproxy
-            "ens_peak_sigma_p16": float(np.percentile(
-                np.max(ens, axis=1), 16)),
-            "ens_peak_sigma_p84": float(np.percentile(
-                np.max(ens, axis=1), 84)),
-        })
-        print(f"{k+1:2d}/20: {zone_layers.tolist()} -> "
-              f"{peak_layer} {'OK' if hit_any else '--'}")
-
-    # --- Zusammenfassung mit any-zone-Quote und Tiefengruppen ---
-    # Flöz- und Hintergrundmodelle getrennt auswerten
-    floez_results = [r for r in results
-                     if r.get("model_class", "floez") == "floez"]
-    bg_results = [r for r in results
-                  if r.get("model_class") == "background"]
-    hits_global = [r["hit_within_1_layer"] for r in floez_results]
-    hits_any = [r["hit_any_zone"] for r in floez_results]
-    ghost_rate = (100.0
-                  * sum(r["ghost_floez_false_positive"] for r in bg_results)
-                  / len(bg_results)) if bg_results else None
-
-    # Tiefengruppen nach oberster wahrer Zonenschicht
-    depth_groups = {}
-    for r in floez_results:
-        first_zone = r["true_zone_layers"][0]
-        if first_zone <= 4:
-            g = "flach_0bis8m"
-        elif first_zone <= 8:
-            g = "mittel_8bis49m"
-        else:
-            g = "tief_49m_plus"
-        depth_groups.setdefault(g, []).append(r)
-
-    group_stats = {}
-    for g, rs in depth_groups.items():
-        group_stats[g] = {
-            "n_tests": len(rs),
-            "hit_rate_global_percent": 100.0
-            * sum(r["hit_within_1_layer"] for r in rs) / len(rs),
-            "hit_rate_any_zone_percent": 100.0
-            * sum(r["hit_any_zone"] for r in rs) / len(rs),
-        }
-
-    # Verteilung der invertierten Maxima (Bias-Diagnose, nur Flöze)
-    peak_counts = {}
-    for r in floez_results:
-        peak_counts[r["inv_peak_layer"]] = \
-            peak_counts.get(r["inv_peak_layer"], 0) + 1
-
-    summary = {
-        "n_tests": n_tests,
-        "n_background_tests": len(bg_results),
-        "ghost_floez_false_positive_percent": ghost_rate,
-        # --- Hauptkennzahlen Rekonstruktionsgüte (Projektkriterium:
-        #     Untergrundtreue, nicht Flözerkennung) ---
-        "reconstruction_median_factor": {
-            "floez_median": float(np.median(
-                [r["median_factor"] for r in floez_results]))
-            if floez_results else None,
-            "floez_p16": float(np.percentile(
-                [r["median_factor"] for r in floez_results], 16))
-            if floez_results else None,
-            "floez_p84": float(np.percentile(
-                [r["median_factor"] for r in floez_results], 84))
-            if floez_results else None,
-            "background_median": float(np.median(
-                [r["median_factor"] for r in bg_results]))
-            if bg_results else None,
-            "background_p16": float(np.percentile(
-                [r["median_factor"] for r in bg_results], 16))
-            if bg_results else None,
-            "background_p84": float(np.percentile(
-                [r["median_factor"] for r in bg_results], 84))
-            if bg_results else None,
-        },
-        "noise": noise,
-        "n_stacks": n_stacks,
-        "n_iterations": n_iterations,
-        "hit_rate_global_percent": 100.0 * sum(hits_global) / len(hits_global),
-        "hit_rate_any_zone_percent": 100.0 * sum(hits_any) / len(hits_any),
-        "depth_groups": group_stats,
-        "inv_peak_layer_distribution": peak_counts,
-        "n_stacks": n_stacks,
-        "sensor": f"Sensys FGM3D/75 (20 pT/sqrt(Hz), {n_stacks} Stacks, "
-                  "0.2% systematische Kalibrierunsicherheit)",
-        "details": results,
-    }
-
-    if output_file:
-        with open(output_file, "w") as f:
-            json.dump(summary, f, indent=2)
-
-    print(f"Trefferquote global: {summary['hit_rate_global_percent']:.0f}% "
-          f"| any-zone: {summary['hit_rate_any_zone_percent']:.0f}% "
-          f"| Geisterfloez-Rate: {ghost_rate:.0f}% "
-          f"({len(bg_results)} Hintergrundmodelle)"
-          f" | Maxima: {peak_counts}")
-    # Hauptkennzahl: Rekonstruktionsgüte (Median-Faktor mit Bändern)
-    rc = summary["reconstruction_median_factor"]
-    if floez_results:
-        print(f"Rekonstruktion Flloeze:    Median-Faktor "
-              f"{rc['floez_median']:.2f} "
-              f"[{rc['floez_p16']:.2f}-{rc['floez_p84']:.2f}]")
-    if bg_results:
-        print(f"Rekonstruktion Hintergrund: Median-Faktor "
-              f"{rc['background_median']:.2f} "
-              f"[{rc['background_p16']:.2f}-{rc['background_p84']:.2f}]")
-
-    # --- Visualisierung: Multi-Test-Grafik ---
-    # Panel 1: Flloezmodelle - wahre gegen invertierte Peak-Tiefe
-    #          (alle 20 Punkte; Diagonale = perfekt, +-1 Schicht Band)
-    # Panel 2: Hintergrundmodelle - wahres gegen invertiertes Profil
-    #          (Geisterfloez-Diagnose: Abweichung nach rechts = Uebertreibung)
-    if plot_file:
-        try:
-            fig, (ax1, ax2) = plt.subplots(1, 2,
-                                           figsize=(14, 6))
-            # Panel 1: Peak-Tiefen-Vergleich (Flloeze)
-            for r in floez_results:
-                hit = r["hit_any_zone"]
-                ax1.plot(r["true_zone_depth_m"], r["inv_peak_depth_m"],
-                         "g^" if hit else "rx", markersize=9,
-                         label="_nolegend_")
-            lims = [0, max(boundaries[-1], 1)]
-            ax1.plot(lims, lims, "k--", alpha=0.5, label="ideal")
-            # +-1-Schicht-Toleranzband (grob: 50 % Tiefe)
-            ax1.fill_between(lims, [0, lims[1] * 0.5],
-                             [lims[1] * 0.5, lims[1]],
-                             color="g", alpha=0.08,
-                             label="Toleranzband (ca. +-1 Schicht)")
-            ax1.set_xlabel("wahre Floeztiefe (m)")
-            ax1.set_ylabel("invertierte Peak-Tiefe (m)")
-            ax1.set_title(f"Floeze: {summary['hit_rate_global_percent']:.0f}%"
-                          f" global / "
-                          f"{summary['hit_rate_any_zone_percent']:.0f}%"
-                          f" any-zone (n={len(floez_results)})")
-            ax1.legend(fontsize=8)
-            ax1.grid(True, alpha=0.3)
-            ax1.set_xscale("symlog")
-            ax1.set_yscale("symlog")
-
-            # Panel 2: Hintergrundmodelle (Geisterfloez)
-            if bg_results:
-                n_bg = len(bg_results)
-                for i, r in enumerate(bg_results):
-                    inv = np.array(r.get("inv_model", []))
-                    if inv.size == 0:
-                        continue
-                    ax2.step(inv, boundaries, where="post",
-                             color=plt.cm.Reds(0.3 + 0.7 * i / n_bg),
-                             label=f"inv seed {r['seed']}"
-                                   f"{' GEIST' if r['ghost_floez_false_positive'] else ''}")
-                ax2.set_xscale("log")
-                ax2.set_xlabel("Leitfaehigkeit (S/m)")
-                ax2.set_ylabel("Tiefe (m)")
-                ax2.invert_yaxis()
-                ax2.set_title(f"Hintergrundmodelle: Geisterfloez-Rate "
-                              f"{ghost_rate:.0f}% (n={n_bg})")
-                ax2.legend(fontsize=8)
-                ax2.grid(True, alpha=0.3)
-            plt.tight_layout()
-            plt.savefig(plot_file, dpi=200)
-            plt.savefig(plot_file.replace(".png", ".pdf"))
-            print(f"Multi-Test-Grafik gespeichert: {plot_file}")
-        except Exception as e:
-            print(f"Multi-Test-Grafik fehlgeschlagen: {e}")
-    return summary
-
-
-def make_dipping_zone_columns(thicknesses, dip_deg=90.0, n_stations=10,
-                              station_spacing=5.0, zone_thickness=3.0,
-                              sigma_zone=5.0, sigma_background=0.02,
-                              z_top=2.0, x_dip_dir=1.0):
-    """Erzeugt 1D-Saeulen fuer ein einfallendes Leitfaehigkeitsfloez.
-
-    Das Floez wird als schmale, geneigte Ebene modelliert (2D-Proxy):
-    an jeder Station x_i liegt die Floezmitte in der Tiefe
-        z_c(x_i) = z_top + x_dip_dir * (i * spacing) * tan(dip_deg)
-    Bei dip=0 (horizontal) bleibt das Floez auf z_top.
-    Alle Rasterschichten, deren Mitte in [z_c - t/2, z_c + t/2] liegt,
-    erhalten sigma_zone (Scheinfloeze -> meist 1-2 Schichten pro Saeule).
-
-    Parameter:
-        thicknesses: Feste Schichtdicken aus make_fixed_layer_mesh
-        dip_deg: Einfallen des Floezes in Grad (0 = saigerecht liegend,
-            90 = saiger/steilstehend). Konvention Geologie: 0 = horizontal.
-        n_stations: Anzahl Sondierungspunkte
-        station_spacing: Abstand der Sondierungspunkte in m
-        zone_thickness: maechtigkeit des Floezes in m (quer zum Einfallen)
-        sigma_zone: Leitfaehigkeit des Floezes (S/m)
-        sigma_background: Leitfaehigkeit des Nebengesteins (S/m)
-        z_top: Tiefe der Floezoberkante unter Station 0 (m)
-        x_dip_dir: +1 = Floez faellt zu steigenden Stationsnummern ein
-
-    Rueckgabe:
-        stations_x: (n_stations,) Stationspositionen in m
-        true_columns: (n_stations, n_layer) Leitfaehigkeitsmodelle je Station
-    """
-    boundaries = np.concatenate(([0.0], np.cumsum(thicknesses)))
-    layer_centers = 0.5 * (boundaries[:-1] + boundaries[1:])
-    n_layer = len(thicknesses) + 1
-
-    # Geologisches Einfallen -> mathematischer Winkel
-    # dip=0 (horizontal): keine Tiefenaenderung; dip nahe 90 (saiger):
-    # tan -> unendlich, deshalb Spezialfall: saiger stehendes Floez
-    # erscheint in der 1D-Saeule als Leiter, der von der Oberkante
-    # abwaerts durch ALLE Tiefen reicht (vertikaler "Dike").
-    vertical = dip_deg >= 89.0
-    slope = np.tan(np.radians(min(dip_deg, 89.0)))
-
-    stations_x = np.arange(n_stations) * station_spacing
-    true_columns = np.full((n_stations, n_layer), sigma_background)
-    for i, x in enumerate(stations_x):
-        z_c = z_top + x_dip_dir * x * slope
-        lo, hi = z_c - zone_thickness / 2.0, z_c + zone_thickness / 2.0
-        if vertical:
-            # Saiger: alle Rasterschichten unterhalb der Floezoberkante
-            # leitfaehig (1D-Sicht auf eine vertikale Leiterebene)
-            mask = layer_centers >= z_top - zone_thickness / 2.0
-            true_columns[i, :len(layer_centers)] = np.where(
-                mask, sigma_zone, sigma_background
-            )
-            true_columns[i, -1] = sigma_zone  # Halbraum mit leitfaehig
-        else:
-            # Gewichtete Zuordnung: Ueberlappungsanteil des Floez-
-            # intervalls [lo, hi] mit jeder Schicht bestimmt deren
-            # Leitfaehigkeit (Aequivalenz-Mittelung). Verhindert
-            # "Loecher", wenn das Floez zwischen Schichtmitten faellt
-            # (bei duennem Floez und dicken Tiefenschichten).
-            for j in range(len(thicknesses)):
-                z0, z1 = boundaries[j], boundaries[j + 1]
-                overlap = max(0.0, min(hi, z1) - max(lo, z0))
-                frac = overlap / (z1 - z0)
-                if frac > 0.0:
-                    # arithmetische Mittelung in sigma (Leitfaehigkeits-
-                    # Mittel), ueberlappt der Graphitanteil die ganze
-                    # Schicht: frac=1 -> sigma_zone
-                    true_columns[i, j] = (
-                        frac * sigma_zone
-                        + (1.0 - frac) * sigma_background
-                    )
-            # Floez liegt vollstaendig unterhalb des Rasters:
-            # Halbraum mit reduzierter Aequivalenzleitfaehigkeit
-            if lo > boundaries[-1]:
-                true_columns[i, -1] = sigma_zone
-    return stations_x, true_columns
-
-
-def run_profile_test(model, norm_stats, thicknesses, times,
-                     src_location, rx_location, radius, current,
-                     device="cuda", dip_deg=90.0, n_stations=10,
-                     station_spacing=5.0, n_iterations=500, lr=0.05,
-                     regularization_weight=0.001, noise=True, n_stacks=1024,
-                     output_prefix="profile", cfg=None, n_restarts=1,
-                     klassisch=False, max_iter_simpeg=50):
-    """Profil-Simulation: einfallendes Floez, 10 Stationen, Pseudosektion.
-
-    Ablauf:
-        1. Wahres 2D-Proxy-Modell (einfallendes Floez) in 1D-Saeulen
-        2. Je Station: Vorwaertsmodellierung + FGM3D/75-Rauschen
-        3. Je Station: 1D-Inversion (unabhaengig, wie im Feld)
-        4. Pseudosektion: Stationsprofil x Tiefe, log10(sigma)
-
-    Rueckgabe:
-        (stations_x, true_columns, inv_columns), Grafiken + JSON werden
-        im Laufordner gespeichert.
-    """
-    inverter = SurrogateInversion(model, times, device=device,
-                                  norm_stats=norm_stats,
-                                  radius=radius, current=current)
-    n_layer = len(thicknesses) + 1
-    boundaries = np.concatenate(([0.0], np.cumsum(thicknesses)))
-
-    # Wahres Modell: Floez mit 5 S/m in widerstaendigem Nebengestein
-    stations_x, true_columns = make_dipping_zone_columns(
-        thicknesses, dip_deg=dip_deg, n_stations=n_stations,
-        station_spacing=station_spacing, zone_thickness=3.0,
-        sigma_zone=5.0, sigma_background=0.02, z_top=2.0,
-    )
-
-    # Je Station: Daten + Rauschen + Inversion
-    inv_columns = np.zeros_like(true_columns)
-    # Ensemble-Statistik (Multi-Start): Median und 16/84-Perzentile
-    # je Station als Unsicherheitsband der Leitfaehigkeiten
-    ens_median = np.zeros_like(true_columns)
-    ens_p16 = np.zeros_like(true_columns)
-    ens_p84 = np.zeros_like(true_columns)
-    noise_dt = compute_noise_dt(times, n_stacks=n_stacks) if noise else None
-    for i in range(n_stations):
-        field_data = run_1d_tdem_forward(
-            thicknesses, true_columns[i], times,
-            src_location, rx_location, radius=radius, current=current,
-        )
-        if noise:
-            field_data = add_receiver_noise(
-                field_data, times, n_stacks=n_stacks, seed=5000 + i
-            )
-        inv_columns[i] = inverter.invert(
-            observed_data=field_data,
-            initial_model=np.array([1e-2] * n_layer),
-            n_iterations=n_iterations,
-            lr=lr,
-            regularization_weight=regularization_weight,
-            noise_dt=noise_dt,
-            verbose=False,
-            n_restarts=n_restarts, seed=6000 + i,
-        )
-        # Ensemble-Statistik je Station (Unsicherheitsbaender)
-        ens = inverter.last_ensemble
-        ens_median[i] = np.median(ens, axis=0)
-        ens_p16[i] = np.percentile(ens, 16, axis=0)
-        ens_p84[i] = np.percentile(ens, 84, axis=0)
-        print(f"Station {i+1}/{n_stations} (x={stations_x[i]:.0f} m): "
-              f"Peak {inv_columns[i].max():.2f} S/m in Schicht "
-              f"{int(np.argmax(inv_columns[i]))}")
-
-    # --- Optional: klassische SimPEG-Inversion je Station ---
-    # (Referenz fuer die Pseudosektion/Flözverfolgung; ca. 30 s je
-    #  Station -> nur fuer Berichtslaeufe aktivieren)
-    simpeg_columns = None
-    if klassisch:
-        print("  Klassische SimPEG-Inversion je Station ...")
-        simpeg_columns = np.zeros_like(true_columns)
-        for i in range(n_stations):
-            field_data_i = run_1d_tdem_forward(
-                thicknesses, true_columns[i], times,
-                src_location, rx_location, radius=radius, current=current,
-            )
-            if noise:
-                field_data_i = add_receiver_noise(
-                    field_data_i, times, n_stacks=n_stacks,
-                    seed=5000 + i,
-                )
-            simpeg_model_i, _ = invert_simpeg_1d(
-                thicknesses, times, field_data_i,
-                radius=radius, current=current,
-                noise_dt=noise_dt, noise=noise,
-                max_iter=max_iter_simpeg,
-            )
-            simpeg_columns[i] = (simpeg_model_i if simpeg_model_i
-                                 is not None else np.nan)
-            print(f"  Station {i+1}/{n_stations} klassisch: Peak "
-                  f"{np.nanmax(simpeg_columns[i]):.2f} S/m in Schicht "
-                  f"{int(np.nanargmax(simpeg_columns[i]))}")
-
-    # --- Pseudosektion (wahr, Surrogate, optional SimPEG) ---
-    panels = [(true_columns, "Wahres Modell"),
-              (inv_columns, "Invertiert (1D je Station)")]
-    if simpeg_columns is not None:
-        panels.append((simpeg_columns, "Klassisch (SimPEG, je Station)"))
-    fig, axes = plt.subplots(1, len(panels), figsize=(7 * len(panels), 8),
-                             sharey=True)
-    for ax, (cols, title) in zip(axes, panels):
-        log_sigma = np.log10(cols)
-        # Schichtgrenzen als Zeilenraster
-        im = ax.pcolormesh(
-            stations_x, boundaries, log_sigma.T,
-            shading="auto", cmap="viridis",
-            vmin=-3, vmax=1,
-        )
-        ax.invert_yaxis()
-        ax.set_xlabel("Position (m)")
-        ax.set_title(f"{title} - Floez {dip_deg:.0f} Grad einfallend")
-        plt.colorbar(im, ax=ax, label="log10 sigma (S/m)")
-    axes[0].set_ylabel("Tiefe (m)")
-    plt.tight_layout()
-    plt.savefig(f"{output_prefix}_section_{int(dip_deg)}deg.png", dpi=200)
-    plt.savefig(f"{output_prefix}_section_{int(dip_deg)}deg.pdf")
-
-    # --- Floezverfolgung: Peak-Tiefe je Station ---
-    peak_layers = np.argmax(inv_columns, axis=1)
-    peak_depths = boundaries[peak_layers]
-    true_peaks = np.argmax(true_columns, axis=1)
-    true_depths = boundaries[true_peaks]
-    fig2, ax2 = plt.subplots(figsize=(8, 5))
-    ax2.plot(stations_x, true_depths, "ko-", label="wahre Floezposition")
-    ax2.plot(stations_x, peak_depths, "rs--",
-             label="invertierte Floezposition (Surrogate)")
-    if simpeg_columns is not None:
-        simpeg_peaks = np.nanargmax(simpeg_columns, axis=1)
-        ax2.plot(stations_x, boundaries[simpeg_peaks], "b^--",
-                 label="invertierte Floezposition (SimPEG)")
-    ax2.invert_yaxis()
-    ax2.set_xlabel("Position (m)")
-    ax2.set_ylabel("Tiefe (m)")
-    ax2.set_title(f"Floezverfolgung, {dip_deg:.0f} Grad einfallend")
-    ax2.legend()
-    ax2.grid(alpha=0.3)
-    plt.tight_layout()
-    plt.savefig(f"{output_prefix}_trace_{int(dip_deg)}deg.png", dpi=200)
-
-    # JSON-Export
-    results = {
-        "dip_deg": dip_deg,
-        "n_stations": n_stations,
-        "station_spacing": station_spacing,
-        "n_stacks": n_stacks if noise else None,
-        "noise": noise,
-        "stations_x": stations_x.tolist(),
-        "layer_boundaries": boundaries.tolist(),
-        "true_columns": true_columns.tolist(),
-        "inv_columns": inv_columns.tolist(),
-        # Ensemble-Statistik (nur bei Multi-Start aussagekraeftig;
-        # bei n_restarts=1 identisch mit inv_columns)
-        "ens_median": ens_median.tolist(),
-        "ens_p16": ens_p16.tolist(),
-        "ens_p84": ens_p84.tolist(),
-        "n_restarts": n_restarts,
-        "true_peak_depths": true_depths.tolist(),
-        "inv_peak_depths": peak_depths.tolist(),
-        "klassisch": klassisch,
-        "simpeg_columns": (simpeg_columns.tolist()
-                           if simpeg_columns is not None else None),
-    }
-    with open(f"{output_prefix}_results_{int(dip_deg)}deg.json", "w") as f:
-        json.dump(results, f, indent=2)
-
-    # Kennzahl: mittlere Tiefenabweichung der Floezposition
-    depth_err = np.abs(peak_depths - true_depths)
-    print(f"Floezverfolgung: mittlere Tiefenabweichung "
-          f"{depth_err.mean():.1f} m, max {depth_err.max():.1f} m")
-    return stations_x, true_columns, inv_columns
-
-
 # =============================================================================
 # PHASE 3E: Referenz-Inversion mit SimPEG (Validierung des Surrogates)
 # =============================================================================
@@ -2932,8 +2333,12 @@ def run_pipeline(device="cuda"):
         torch.save(inv_model.state_dict(),
                    os.path.join(run_dir, "inversion_mlp_final.pth"))
 
-    # --- Phase 3: Inversion ---
-    print(f"\n--- Phase 3: Inversion ({cfg['n_iterations']} Iterationen) ---")
+    # --- Phase 3: Benchmark ueber kanonische Testmodelle ---
+    # Standard-Test fuer ein TDEM-Surrogate: wenige kanonische Modelle
+    # (Halbraum, 2-Schicht, duennes tiefes Floez). Je Modell:
+    # SimPEG-Forward + Surrogate-Inversion + direkte NN-Inversion,
+    # Vergleich mit dem wahren Modell (Median-Faktor 10^median|dlog10|).
+    print(f"\n--- Phase 3: Benchmark ({cfg['n_iterations']} Iterationen je Inversion) ---")
 
     # Totzeit (Ramp-off) fuer die Test-Geometrie; SurrogateInversion
     # rechnet dieselbe Totzeit automatisch aus radius_test/current_test
@@ -2950,61 +2355,81 @@ def run_pipeline(device="cuda"):
           f"{int(np.sum(times < t_off['t_excl']))}/{len(times)} Kanaele "
           f"vor {t_off['t_excl'] * 1e6:.1f} us betroffen")
 
-    # Synthetisches Testmodell: tiefes Floez (Lage in CONFIG), auf die
-    # richtige Rasterzelle umgerechnet; Abbildung zeigt wahr vs. invertiert
-    true_model = make_deep_floez_model(
+    inverter = SurrogateInversion(
+        model, times, device=device, norm_stats=norm_stats,
+        radius=cfg.get("radius_test", 20.0),
+        current=cfg.get("current_test", 5.0),
+    )
+    initial_model = np.array([1e-2] * n_layer)
+    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
+
+    # kanonische Testmodelle: Halbraum, 2-Schicht, tiefes Floez (aus CONFIG)
+    two_layer = np.full(n_layer, 0.01)
+    two_layer[int(np.searchsorted(zb, 20.0)):] = 0.1
+    floez_model = make_deep_floez_model(
         thicknesses,
         z_top_m=cfg.get("test_floez_z_top", 60.0),
         thickness_m=cfg.get("test_floez_thickness", 1.0),
         sigma_zone=cfg.get("test_floez_sigma", 1.0),
         sigma_background=cfg.get("test_floez_sigma_bg", 0.01),
     )
-    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
-    zl = int(np.argmax(true_model))
-    print(f"Testmodell tiefes Floez: z_top="
-          f"{cfg.get('test_floez_z_top', 60.0)} m, "
-          f"t={cfg.get('test_floez_thickness', 1.0)} m, "
-          f"sigma={cfg.get('test_floez_sigma', 1.0)} S/m -> Schicht {zl} "
-          f"({zb[zl]:.1f}-{zb[zl + 1]:.1f} m), Zell-sigma "
-          f"{true_model[zl]:.3f} S/m")
-    field_data = run_1d_tdem_forward(
-        thicknesses, true_model, times,
-        src_location, rx_location,
-        radius=cfg.get("radius_test", cfg["radius"]), current=cfg.get("current_test", cfg["current"]),
-    )
+    test_models = [
+        ("Halbraum 0.01 S/m", np.full(n_layer, 0.01)),
+        ("2-Schicht 0.01/0.1 S/m ab 20 m", two_layer),
+        (f"Floez z_top={cfg.get('test_floez_z_top', 60.0)} m, "
+         f"t={cfg.get('test_floez_thickness', 1.0)} m, "
+         f"sigma={cfg.get('test_floez_sigma', 1.0)} S/m", floez_model),
+    ]
 
-    initial_model = np.array([1e-2] * n_layer)
-
-    # radius/current muessen uebergeben werden, wenn das Surrogate
-    # konditioniert trainiert wurde (Netz mit 15 Eingaben)
-    inverter = SurrogateInversion(
-        model, times, device=device, norm_stats=norm_stats,
-        radius=cfg.get("radius_test", 20.0),
-        current=cfg.get("current_test", 5.0),
-    )
-    result = inverter.invert(
-        observed_data=field_data,
-        initial_model=initial_model,
-        n_iterations=cfg["n_iterations"],
-        lr=cfg["inv_lr"],
-        regularization_weight=cfg["reg_weight"],
-    )
-
-    # --- Phase 3 (Variante B): direkte Inversion per trainiertem InvNet ---
-    direct_result = None
-    if inv_model is not None:
-        direct_result = invert_direct(
-            inv_model, inv_norm_stats, field_data, times,
-            radius=cfg.get("radius_test", 20.0),
-            current=cfg.get("current_test", 5.0),
-            device=device, dead_time=inverter.dead_time,
+    benchmark = []
+    for name, true_model in test_models:
+        field_data = run_1d_tdem_forward(
+            thicknesses, true_model, times,
+            src_location, rx_location,
+            radius=cfg.get("radius_test", cfg["radius"]),
+            current=cfg.get("current_test", cfg["current"]),
         )
-        surr_rel = float(np.mean(np.abs(result - true_model)
-                                 / true_model * 100))
-        dir_rel = float(np.mean(np.abs(direct_result - true_model)
-                                / true_model * 100))
-        print(f"Direkte NN-Inversion: mittl. rel. Fehler {dir_rel:.1f} % | "
-              f"Surrogate-Inversion: {surr_rel:.1f} %")
+        result = inverter.invert(
+            observed_data=field_data,
+            initial_model=initial_model,
+            n_iterations=cfg["n_iterations"],
+            lr=cfg["inv_lr"],
+            regularization_weight=cfg["reg_weight"],
+        )
+        direct_result = None
+        if inv_model is not None:
+            direct_result = invert_direct(
+                inv_model, inv_norm_stats, field_data, times,
+                radius=cfg.get("radius_test", 20.0),
+                current=cfg.get("current_test", 5.0),
+                device=device, dead_time=inverter.dead_time,
+            )
+
+        def _med_factor(sol, ref):
+            return float(10 ** np.median(
+                np.abs(np.log10(sol) - np.log10(ref))))
+
+        entry = {
+            "name": name,
+            "true_model": true_model.tolist(),
+            "surrogate_model": result.tolist(),
+            "direct_model": (direct_result.tolist()
+                             if direct_result is not None else None),
+            "surrogate_median_factor": _med_factor(result, true_model),
+            "direct_median_factor": (_med_factor(direct_result, true_model)
+                                     if direct_result is not None else None),
+            "surrogate_peak_layer": int(np.argmax(result)),
+            "true_peak_layer": int(np.argmax(true_model)),
+        }
+        benchmark.append(entry)
+        line = (f"  [{name}] Surrogate: Faktor "
+                f"{entry['surrogate_median_factor']:.2f}, Peak Schicht "
+                f"{entry['surrogate_peak_layer']} (wahr "
+                f"{entry['true_peak_layer']})")
+        if direct_result is not None:
+            line += (f" | NN-direkt: Faktor "
+                     f"{entry['direct_median_factor']:.2f}")
+        print(line)
 
     print(f"\nPhase 3 abgeschlossen ({time.time() - t0:.1f}s)")
 
@@ -3023,6 +2448,7 @@ def run_pipeline(device="cuda"):
                                   if direct_result is not None else None),
         "final_train_loss": losses[-1],
         "turnoff": {k: float(v) for k, v in t_off.items()},
+        "benchmark": benchmark,
         "true_model": true_model.tolist(),
         "layer_boundaries": np.cumsum(thicknesses).tolist(),
         "inverted_model": result.tolist(),
@@ -3055,92 +2481,6 @@ def run_pipeline(device="cuda"):
           f"{np.abs(result - true_model) / true_model * 100}")
     print(f"\nGesamtzeit: {time.time() - t0:.1f}s")
     print("=" * 60)
-
-    # --- Phase 3B (optional): Mehrfach-Test ---
-    # 1. Mit FGM3D/75-Rauschen (Feldfall-Simulation)
-    # 2. Ohne Rauschen (Bias-Diagnose: Haufen sich die invertierten
-    #    Maxima auch ohne Rauschen bei ~Schicht 8, liegt es am
-    #    Optimierer/Regularisierung; sonst am Rauschen)
-    RUN_MULTI_TEST = True   # Bei Bedarf auf False setzen
-    if RUN_MULTI_TEST:
-        print("\n" + "=" * 60)
-        print(f"MULTI-TEST (20 Modelle, MIT FGM3D/75-Rauschen, "
-              f"{cfg.get('n_stacks', 32)} Stacks)")
-        print("=" * 60)
-        run_multi_test(
-            model=model,
-            norm_stats=norm_stats,
-            thicknesses=thicknesses,
-            times=times,
-            src_location=src_location,
-            rx_location=rx_location,
-            radius=cfg.get("radius_test", cfg["radius"]),
-            current=cfg.get("current_test", cfg["current"]),
-            device=device,
-            n_tests=20,
-            n_iterations=500,
-            lr=cfg["inv_lr"],
-            regularization_weight=cfg["reg_weight"],
-            noise=True,
-            n_stacks=cfg.get("n_stacks", 32),
-            n_restarts=cfg.get("n_restarts", 1),
-            output_file=os.path.join(run_dir, "multi_test_results.json"),
-            plot_file=os.path.join(run_dir, "multi_test_results.png"),
-        )
-
-        print("\n" + "=" * 60)
-        print("MULTI-TEST (20 Modelle, OHNE Rauschen - Bias-Diagnose)")
-        print("=" * 60)
-        run_multi_test(
-            model=model,
-            norm_stats=norm_stats,
-            thicknesses=thicknesses,
-            times=times,
-            src_location=src_location,
-            rx_location=rx_location,
-            radius=cfg.get("radius_test", cfg["radius"]),
-            current=cfg.get("current_test", cfg["current"]),
-            device=device,
-            n_tests=20,
-            n_iterations=500,
-            lr=cfg["inv_lr"],
-            regularization_weight=cfg["reg_weight"],
-            noise=False,
-            output_file=os.path.join(run_dir,
-                                     "multi_test_results_no_noise.json"),
-            plot_file=os.path.join(run_dir,
-                                   "multi_test_results_no_noise.png"),
-        )
-
-        # --- Phase 3C: Profil-Test (einfallendes Floez, 10 Stationen) ---
-        # Einfallswinkel: 90 = saiger (steilstehend), 80, 70, 60, 45, 20 = flach
-        for dip in [90.0, 80.0, 70.0, 60.0, 45.0, 20.0]:
-            print("\n" + "=" * 60)
-            print(f"PROFIL-TEST: Floez {dip:.0f} Grad einfallend, "
-                  f"10 Stationen, {cfg.get('n_stacks', 32)} Stacks")
-            print("=" * 60)
-            run_profile_test(
-                model=model,
-                norm_stats=norm_stats,
-                thicknesses=thicknesses,
-                times=times,
-                src_location=src_location,
-                rx_location=rx_location,
-                radius=cfg.get("radius_test", cfg["radius"]),
-                current=cfg.get("current_test", cfg["current"]),
-                device=device,
-                dip_deg=dip,
-                n_stations=cfg.get("n_stations", 10),
-                station_spacing=cfg.get("station_spacing", 5.0),
-                n_iterations=cfg["n_iterations"],
-                lr=cfg["inv_lr"],
-                regularization_weight=cfg["reg_weight"],
-                noise=True,
-                n_stacks=cfg.get("n_stacks", 32),
-            n_restarts=cfg.get("n_restarts", 1),
-                output_prefix=os.path.join(run_dir, "profile"),
-                klassisch=klassisch,             # SimPEG je Station (~30 s)
-            )
 
     print("\n" + "=" * 60)
     print(f"GESAMTLAUFZEIT PROZESS: {time.time() - t0:.1f} s "
