@@ -562,9 +562,13 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
 
 
 # =============================================================================
-# PHASE 2A: 1D-Surrogate-Modell (MLP) mit PyTorch
+# PHASE 2A: Forward-NN (eigenes Netz #1)
 # =============================================================================
-# Zweck: Surrogate fuer 1D-TDEM-Vorwaertsmodellierung
+# Zweck: Surrogate fuer 1D-TDEM-Vorwaertsmodellierung (sigma -> dB/dt).
+# Wird NUR offline gebraucht (Aufbau/Validierung des Inversions-NNs);
+# im Feld laeuft nur das Inversions-NN (Phase 2D).
+# Getestet gegen SimPEG-Forward: die Hold-out-Testdaten (20 %) sind echte
+# SimPEG-Forward-Antworten -> Test-RMSE ist direkt der Vergleich zu SimPEG.
 # Input:  Leitfaehigkeitsmodell (sigma_model, log10-transformiert)
 # Output: EM-Antwort (dB/dt pro Zeitkanal, log10-transformiert)
 # Hardware: RTX 4070 Mobile (8 GB VRAM) - vollstaendig ausreichend
@@ -901,10 +905,14 @@ def train_surrogate_mlp(models, responses, n_model_params, n_time_channels,
 
 
 # =============================================================================
-# PHASE 2D: End-to-End-Inversionsnetz (Variante B: Kurve -> Modell direkt)
+# PHASE 2D: Inversions-NN (eigenes Netz #2, getrennt vom Forward-NN)
 # =============================================================================
-# Ergaenzt das Forward-Surrogate (Phase 2A): statt Inversion per Adam durch
-# das Surrogate wird hier das INVERSE Mapping kurve -> sigma direkt trainiert.
+# Eigenes Netz fuer den Feldweg: Kurve -> sigma in EINEM Forward-Pass.
+# Trainiert auf den (Kurve, wahres Modell)-Paaren aus Phase 1; getestet
+# gegen das jeweilige WAHRE Untergrundmodell (Test-RMSE in log10-sigma auf
+# dem Hold-out-Testset + Benchmark-Median-Faktor). Das Forward-NN (2A) wird
+# dafuer nur zum Aufbau/Validieren gebraucht, im Feld nicht mehr.
+# Ergaenzt die Surrogate-Inversion (Adam durch das Forward-NN, Phase 3).
 # Kein SimPEG-Gegenpart noetig: die Trainingsdaten enthalten ja die wahren
 # Untergruende (aus Phase 1). Wichtig: konsequente Logarithmierung -
 # log10(sigma) als Ziel, log10|dB/dt| und log10(t) als Eingabe (die Zeitachse
