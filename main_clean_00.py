@@ -1612,16 +1612,17 @@ def make_deep_floez_model(thicknesses, z_top_m=60.0, thickness_m=1.0,
     """Testmodell mit Floez definierter Lage: leitfaehige Zone
     [z_top, z_top+thickness] in widerstaendigem Nebengestein.
 
-    Umrechnung auf das feste Schichtraster: die Zelle, die das
-    Zonen-Zentrum enthaelt, erhaelt vollstaendig sigma_zone ("auf die
-    richtige Zelle umgerechnet"); weitere angeschnittene Zellen werden
-    flaechengewichtet gemittelt (arithmetisch in sigma). Liegt die Zone
-    ganz unterhalb des Rasters, erhaelt der Halbraum sigma_zone.
+    Umrechnung auf das feste Schichtraster: flaechengewichtete
+    Aequivalenzleitfaehigkeit je Zelle (arithmetisches Mittel in sigma,
+    gewichtet mit der Ueberlappung). Beispiel: 1 m Floez mit 1 S/m in
+    einer 25.6 m dicken Zelle mit 0.01 S/m Hintergrund ergibt
+    (1*1.0 + 24.6*0.01)/25.6 ~ 0.049 S/m in dieser Zelle - NICHT volle
+    1 S/m (das waere ein 25 m maechtiger Leiter). Liegt die Zone ganz
+    unterhalb des Rasters, erhaelt der Halbraum sigma_zone.
 
     Rueckgabe: sigma_model (n_layer,) in S/m
     """
     boundaries = np.concatenate(([0.0], np.cumsum(thicknesses)))
-    centers = 0.5 * (boundaries[:-1] + boundaries[1:])
     n_layer = len(thicknesses) + 1
     sigma_model = np.full(n_layer, sigma_background)
     lo, hi = z_top_m, z_top_m + thickness_m
@@ -1632,10 +1633,7 @@ def make_deep_floez_model(thicknesses, z_top_m=60.0, thickness_m=1.0,
         if frac > 0.0:
             sigma_model[j] = (frac * sigma_zone
                               + (1.0 - frac) * sigma_background)
-    # Zelle mit Zonen-Zentrum bekommt die volle Leitfaehigkeit
-    j_star = int(np.argmin(np.abs(centers - 0.5 * (lo + hi))))
-    if lo < boundaries[-1]:
-        sigma_model[j_star] = sigma_zone
+    # Halbraum, falls die Zone ganz unterhalb des Rasters liegt
     if lo > boundaries[-1]:
         sigma_model[-1] = sigma_zone
     return sigma_model
