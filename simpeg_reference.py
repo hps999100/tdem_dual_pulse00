@@ -7,15 +7,18 @@ Trainings-JSON-Cache, gleiche Zeiten, Zentralschleife src=rx=[0,0,0.5],
 gleiches Schichtraster) einmal SimPEG-Forward UND SimPEG-Inversion.
 
 Ablauf:
-  - existiert der JSON-Cache (tdem_results/simpeg_reference_n<N>_s<seed>.json),
-    wird er geladen (kein SimPEG-Lauf noetig)
-  - sonst: 5 Modelle (aus dem Trainings-Cache, sonst neu generiert mit seed),
-    je Modell SimPEG-Forward + SimPEG-Inversion, alles als JSON gespeichert
+  - existiert der JSON-Cache (tdem_results/simpeg_reference_n<N>_s<seed>.json)
+    UND enthaelt er wirklich N Proben mit SimPEG-Inversion, wird er geladen
+    (kein SimPEG-Lauf noetig; der Cache-Treffer wird explizit geloggt)
+  - sonst (oder mit --force): N Modelle (aus dem Trainings-Cache, sonst neu
+    generiert mit seed), je Modell SimPEG-Forward + SimPEG-Inversion,
+    alles als JSON gespeichert
   - Bild: Forward-Kurven + Inversionsprofile (wahr vs SimPEG-invertiert);
     falls --run-dir auf einen fertigen Surrogate-Lauf zeigt, werden Surrogate-
     Forward/Inversion und InvNet als Vergleich ueberlagert
 
-Aufruf:  python simpeg_reference.py [--n 5] [--seed 42] [--run-dir tdem_results/<lauf-id>]
+Aufruf:  python simpeg_reference.py [--n 5] [--seed 42] [--force]
+         [--run-dir tdem_results/<lauf-id>] [--max-iter-simpeg 100]
 """
 import argparse
 import json
@@ -44,16 +47,24 @@ def build_inputs(n, seed, cfg):
     thicknesses = m.make_fixed_layer_mesh(
         cfg["z_multiplier"], cfg["first_layer"], cfg["z_max"])
 
-    cache = os.path.join(
-        "tdem_results",
-        f"training_data_n{cfg['n_samples']}_s{seed}.json")
-    if os.path.exists(cache):
+    # Trainings-Cache: DEV- und FULL-CONFIG pruefen (n_samples unterscheidet
+    # sich, d.h. der Dateiname haengt davon ab, welcher Lauf zuletzt lief)
+    cache = None
+    for cfg_try in (cfg, m.FULL_CONFIG):
+        cand = os.path.join(
+            "tdem_results",
+            f"training_data_n{cfg_try['n_samples']}_s{seed}.json")
+        if os.path.exists(cand):
+            cache = cand
+            break
+    if cache is not None:
         with open(cache, "r", encoding="utf-8") as f:
             d = json.load(f)
         models = np.array(d["models"][:n])
         radii = np.array(d["radii"][:n])
         currents = np.array(d["currents"][:n])
-        print(f"Modelle/Geometrie aus Trainings-Cache: {cache}")
+        print(f"Modelle/Geometrie aus Trainings-Cache: "
+              f"{os.path.abspath(cache)}")
     else:
         rng = np.random.default_rng(seed)
         n_layer = len(thicknesses) + 1
@@ -69,16 +80,43 @@ def build_inputs(n, seed, cfg):
     return times, src_location, rx_location, thicknesses, models, radii, currents
 
 
-def run_simpeg(n, seed, max_iter_simpeg=100):
+def _cache_valid(data, n):
+    """Cache nur verwenden, wenn er wirklich n Proben mit berechneter
+    SimPEG-Inversion enthaelt (simpeg_inv_model darf nicht null sein)."""
+    try:
+        samples = data["samples"]
+    except (TypeError, KeyError):
+        return False
+    if len(samples) < n:
+        return False
+    return all(s.get("simpeg_inv_model") is not None for s in samples[:n])
+
+
+def run_simpeg(n, seed, max_iter_simpeg=100, force=False):
     cfg = dict(m.DEV_CONFIG)
     times, src, rx, thicknesses, models, radii, currents = build_inputs(n, seed, cfg)
     cache = os.path.join("tdem_results",
                          f"simpeg_reference_n{n}_s{seed}.json")
-    if os.path.exists(cache):
-        with open(cache, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        print(f"SimPEG-Referenz aus JSON-Cache geladen: {cache}")
-        return data, times, thicknesses, cfg
+    cache_abs = os.path.abspath(cache)
+    if os.path.exists(cache) and not force:
+        data = None
+        try:
+            with open(cache, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError) as e:
+            print(f"Cache unleserlich ({e}) -> wird neu berechnet")
+        if data is not None and _cache_valid(data, n):
+            print(f"SimPEG-Referenz aus JSON-Cache geladen (KEIN SimPEG-Lauf): "
+                  f"{cache_abs}")
+            print(f"  {len(data['samples'])} Proben im Cache, alle mit "
+                  f"SimPEG-Inversion - neu rechnen mit: --force")
+            return data, times, thicknesses, cfg
+        print(f"Cache vorhanden, aber ungueltig/leer: {cache_abs} "
+              f"-> SimPEG wird neu gerechnet")
+    elif os.path.exists(cache):
+        print(f"--force: vorhandener Cache wird ueberschrieben: {cache_abs}")
+    else:
+        print(f"Kein Cache gefunden ({cache_abs}) -> SimPEG wird neu gerechnet")
 
     print(f"\n--- SimPEG-Referenz: Forward + Inversion fuer {n} Proben ---")
     samples = []
@@ -215,13 +253,16 @@ def main():
     ap.add_argument("--run-dir", default=None,
                     help="fertiger Surrogate-Laufordner fuer Vergleichs-Overlay")
     ap.add_argument("--max-iter-simpeg", type=int, default=100)
+    ap.add_argument("--force", action="store_true",
+                    help="JSON-Cache ignorieren und SimPEG komplett neu rechnen")
     args = ap.parse_args()
 
     import torch
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Geraet: {device}")
     data, times, thicknesses, cfg = run_simpeg(args.n, args.seed,
-                                               args.max_iter_simpeg)
+                                               args.max_iter_simpeg,
+                                               force=args.force)
     plot(data, times, thicknesses, run_dir=args.run_dir, device=device)
 
 
