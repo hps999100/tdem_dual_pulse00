@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""SimPEG-Referenzlauf fuer den Vergleich mit dem Surrogate.
+"""SimPEG-Referenzlauf fuer den Vergleich mit dem Inversions-NN.
 
 Eigenstaendige Datei: rechnet fuer N Proben (default 5) mit GENAU DEN
-GLEICHEN EINGABEN wie das Surrogate (gleiche Modelle/radius/current aus dem
+GLEICHEN EINGABEN wie das Training (gleiche Modelle/radius/current aus dem
 Trainings-JSON-Cache, gleiche Zeiten, Zentralschleife src=rx=[0,0,0.5],
 gleiches Schichtraster) einmal SimPEG-Forward UND SimPEG-Inversion.
 
@@ -13,9 +13,8 @@ Ablauf:
   - sonst (oder mit --force): N Modelle (aus dem Trainings-Cache, sonst neu
     generiert mit seed), je Modell SimPEG-Forward + SimPEG-Inversion,
     alles als JSON gespeichert
-  - Bild: Forward-Kurven + Inversionsprofile (wahr vs SimPEG-invertiert);
-    falls --run-dir auf einen fertigen Surrogate-Lauf zeigt, werden Surrogate-
-    Forward/Inversion als Vergleich ueberlagert
+  - Bild: oben SimPEG-Forward-Kurven, unten Inversionsprofile
+    (wahr vs SimPEG-Inv vs Inversions-NN aus --run-dir, falls vorhanden)
 
 Aufruf:  python simpeg_reference.py [--n 5] [--seed 42] [--force]
          [--run-dir tdem_results/<lauf-id>] [--max-iter-simpeg 100]
@@ -39,7 +38,7 @@ print(f"main_clean_00 geladen von: {m.__file__}")
 
 
 def build_inputs(n, seed, cfg):
-    """Gleiche Eingaben wie das Surrogate: Modelle/radius/current aus dem
+    """Gleiche Eingaben wie das Training: Modelle/radius/current aus dem
     Trainings-JSON-Cache (erste n Proben), sonst neu generiert mit seed."""
     times = np.logspace(-5, np.log10(0.02), cfg["n_times"])
     src_location = np.array([0.0, 0.0, 0.5])
@@ -140,7 +139,6 @@ def run_simpeg(n, seed, max_iter_simpeg=100, force=False):
         "meta": {"n": n, "seed": seed, "max_iter_simpeg": max_iter_simpeg,
                  "times": times.tolist(), "src": src.tolist(), "rx": rx.tolist(),
                  "thicknesses": thicknesses.tolist(),
-                 "radius_test_clamped": "80% rule see main pipeline",
                  "noise": False},
         "samples": samples,
     }
@@ -155,21 +153,23 @@ def plot(data, times, thicknesses, run_dir=None, device="cuda"):
     import matplotlib.pyplot as plt
     n = data["meta"]["n"]
     samples = data["samples"]
-    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
 
-    # optional Surrogate aus run_dir laden und fuer Vergleich invertieren
-    surr = None
-    if run_dir and os.path.exists(os.path.join(run_dir, "surrogate_mlp_final.pth")):
+    # optional Inversions-NN aus run_dir laden fuer Vergleich
+    inv_net = inv_norm = None
+    if run_dir and os.path.exists(os.path.join(run_dir, "inversion_mlp_final.pth")):
         import torch
         cfg = dict(m.DEV_CONFIG)
-        norm = torch.load(os.path.join(run_dir, "norm_stats.pth"),
-                          map_location=device, weights_only=True)
-        surr = m.TDEMSurrogateMLP(len(norm["mu_x"]) - 2, len(times),
-                                  hidden_dims=cfg["hidden_dims"], n_cond=2)
-        surr.load_state_dict(torch.load(
-            os.path.join(run_dir, "surrogate_mlp_final.pth"), map_location=device))
-        surr.to(device).eval()
-        print(f"Surrogate geladen: {run_dir}")
+        inv_norm = torch.load(os.path.join(run_dir, "inv_norm_stats.pth"),
+                              map_location=device, weights_only=True)
+        inv_net = m.TDEMInversionMLP(len(times), len(samples[0]["model"]),
+                                     hidden_dims=cfg.get("inv_hidden_dims",
+                                                         [512, 512, 256]),
+                                     n_cond=2)
+        inv_net.load_state_dict(torch.load(
+            os.path.join(run_dir, "inversion_mlp_final.pth"),
+            map_location=device))
+        inv_net.to(device).eval()
+        print(f"Inversions-NN geladen: {run_dir}")
 
     fig, axes = plt.subplots(2, n, figsize=(4.5 * n, 9),
                              gridspec_kw={"height_ratios": [1, 1.4]})
@@ -178,17 +178,12 @@ def plot(data, times, thicknesses, run_dir=None, device="cuda"):
     for i, s in enumerate(samples):
         true_model = np.array(s["model"])
         r, c = s["radius_m"], s["current_A"]
-        # oben: Forward-Kurven
+        t_excl = m.turnoff_exclusion_time(r, c)["t_excl"]
+        # oben: Forward-Kurve (SimPEG)
         ax = axes[0, i]
         ax.loglog(np.asarray(times) * 1e3,
                   np.abs(np.asarray(s["simpeg_dpred"])), "k.-",
                   label="SimPEG forward")
-        if surr is not None:
-            inv = m.SurrogateInversion(surr, times, device=device,
-                                       norm_stats=norm, radius=r, current=c)
-            ax.loglog(np.asarray(times) * 1e3,
-                      np.abs(inv.forward_surrogate(true_model)), "r--",
-                      label="Surrogate forward")
         ax.set_title(f"Probe {i}: R={r:.0f} m, I={c:.1f} A", fontsize=9)
         ax.set_xlabel("Zeit (ms)")
         ax.grid(True, which="both", alpha=0.3)
@@ -201,14 +196,13 @@ def plot(data, times, thicknesses, run_dir=None, device="cuda"):
             z, sv = m._model_to_depth_profile(
                 np.array(s["simpeg_inv_model"]), thicknesses)
             ax.plot(sv, z, "b--", label="SimPEG-Inv")
-        if surr is not None:
-            res = inv.invert(np.asarray(s["simpeg_dpred"]),
-                             np.full(len(true_model), 1e-2),
-                             n_iterations=cfg["n_iterations"], lr=cfg["inv_lr"],
-                             regularization_weight=cfg["reg_weight"],
-                             verbose=False)
-            z, sv = m._model_to_depth_profile(res, thicknesses)
-            ax.plot(sv, z, "r--", label="Surrogate-Inv")
+        if inv_net is not None:
+            dn = m.invert_direct(inv_net, inv_norm,
+                                 np.asarray(s["simpeg_dpred"]), times,
+                                 radius=r, current=c, device=device,
+                                 dead_time=t_excl)
+            z, sv = m._model_to_depth_profile(dn, thicknesses)
+            ax.plot(sv, z, "r--", label="NN-Inv")
         ax.set_xscale("log")
         ax.invert_yaxis()
         ax.set_xlabel("sigma (S/m)")
@@ -216,8 +210,8 @@ def plot(data, times, thicknesses, run_dir=None, device="cuda"):
         ax.legend(fontsize=8)
     axes[0, 0].set_ylabel("|dB/dt| (T/s)")
     axes[1, 0].set_ylabel("Tiefe (m)")
-    fig.suptitle(f"SimPEG-Referenz vs Surrogate (n={n}, seed="
-                 f"{data['meta']['seed']})")
+    fig.suptitle(f"SimPEG-Referenz vs Inversions-NN (n={n}, "
+                 f"seed={data['meta']['seed']})")
     fig.tight_layout()
     out = os.path.join("tdem_results",
                        f"simpeg_reference_n{n}_s{data['meta']['seed']}")
@@ -233,7 +227,8 @@ def main():
     ap.add_argument("--n", type=int, default=5)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--run-dir", default=None,
-                    help="fertiger Surrogate-Laufordner fuer Vergleichs-Overlay")
+                    help="fertiger Laufordner mit inversion_mlp_final.pth "
+                         "fuer NN-Vergleichs-Overlay")
     ap.add_argument("--max-iter-simpeg", type=int, default=100)
     ap.add_argument("--force", action="store_true",
                     help="JSON-Cache ignorieren und SimPEG komplett neu rechnen")
