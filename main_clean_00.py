@@ -2230,6 +2230,61 @@ def run_reference_inversion(model, norm_stats, thicknesses, times,
     return summary
 
 
+def plot_comparisons(benchmark, thicknesses, times, output_prefix="tdem"):
+    """Vergleichs-Abbildungen aus dem Benchmark:
+    (1) Forward: SimPEG- vs Surrogate-Kurve je Modell (gleiche Modelle)
+    (2) Inversion: wahr vs Surrogate-Inv vs NN-direkt vs (optional) SimPEG-Inv,
+        beide Inversionen auf Surrogate-Forward-Daten (fairer Vergleich)
+    """
+    n = len(benchmark)
+    axes1 = np.atleast_1d(plt.subplots(1, n, figsize=(5 * n, 4),
+                                       sharey=True)[1])
+    for ax, e in zip(axes1, benchmark):
+        ax.loglog(np.asarray(times) * 1e3, np.abs(np.asarray(e["simpeg_data"])),
+                  "k.-", label="SimPEG")
+        ax.loglog(np.asarray(times) * 1e3,
+                  np.abs(np.asarray(e["surrogate_data"])),
+                  "r--", label="Surrogate")
+        ax.set_title(e["name"], fontsize=9)
+        ax.set_xlabel("Zeit (ms)")
+        ax.grid(True, which="both", alpha=0.3)
+        ax.legend(fontsize=8)
+    axes1[0].set_ylabel("|dB/dt| (T/s)")
+    axes1[0].figure.suptitle("Forward-Vergleich: SimPEG vs Surrogate")
+    axes1[0].figure.tight_layout()
+    axes1[0].figure.savefig(f"{output_prefix}_forward_compare.png", dpi=200)
+    axes1[0].figure.savefig(f"{output_prefix}_forward_compare.pdf")
+
+    axes2 = np.atleast_1d(plt.subplots(1, n, figsize=(5 * n, 5))[1])
+    for ax, e in zip(axes2, benchmark):
+        z, s = _model_to_depth_profile(np.array(e["true_model"]), thicknesses)
+        ax.plot(s, z, "k-", lw=2, label="wahr")
+        z, s = _model_to_depth_profile(
+            np.array(e["surrogate_model_on_surr_data"]), thicknesses)
+        ax.plot(s, z, "r--", label="Surrogate-Inv (Surr-Daten)")
+        if e.get("direct_model") is not None:
+            z, s = _model_to_depth_profile(np.array(e["direct_model"]),
+                                           thicknesses)
+            ax.plot(s, z, ":", color="orange", label="NN-direkt")
+        if e.get("simpeg_model_on_surr_data") is not None:
+            z, s = _model_to_depth_profile(
+                np.array(e["simpeg_model_on_surr_data"]), thicknesses)
+            ax.plot(s, z, "b--", label="SimPEG-Inv (Surr-Daten)")
+        ax.set_xscale("log")
+        ax.invert_yaxis()
+        ax.set_title(e["name"], fontsize=9)
+        ax.set_xlabel("sigma (S/m)")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8)
+    axes2[0].set_ylabel("Tiefe (m)")
+    axes2[0].figure.suptitle("Inversions-Vergleich auf Surrogate-Forward-Daten")
+    axes2[0].figure.tight_layout()
+    axes2[0].figure.savefig(f"{output_prefix}_inv_compare.png", dpi=200)
+    axes2[0].figure.savefig(f"{output_prefix}_inv_compare.pdf")
+    print(f"Vergleichs-Plots: {output_prefix}_forward_compare.* / "
+          f"{output_prefix}_inv_compare.*")
+
+
 def run_speed_benchmark(model, norm_stats, inv_model, inv_norm_stats,
                         thicknesses, times, src_location, rx_location,
                         radius, current, device="cuda", n_models=1,
@@ -2503,6 +2558,7 @@ def run_pipeline(device="cuda"):
         fwd_rmse = float(np.sqrt(np.mean(
             (np.log10(np.abs(fwd_pred) + 1e-30)
              - np.log10(np.abs(field_data) + 1e-30)) ** 2)))
+        simpeg_data = field_data.copy()  # un verrauscht fuer Plots
         # leichtes Rausch-Robustness (geseeded, ohne zusaetzlichen SimPEG-Lauf)
         noise_dt = None
         if cfg.get("benchmark_noise", False):
@@ -2526,6 +2582,24 @@ def run_pipeline(device="cuda"):
                 current=cfg.get("current_test", 5.0),
                 device=device, dead_time=inverter.dead_time,
             )
+        # Fairer Inversions-Vergleich: BEIDE Inversionen auf Daten aus dem
+        # Surrogate-Forward (kein Forward-Mismatch im Vergleich)
+        result_sd = inverter.invert(
+            observed_data=fwd_pred,
+            initial_model=initial_model,
+            n_iterations=cfg["n_iterations"],
+            lr=cfg["inv_lr"],
+            regularization_weight=cfg["reg_weight"],
+            verbose=False,
+        )
+        simpeg_sd = None
+        if klassisch:  # teure SimPEG-Inversion nur wenn eingeschaltet
+            simpeg_sd, _ = invert_simpeg_1d(
+                thicknesses, times, fwd_pred,
+                radius=cfg.get("radius_test", 20.0),
+                current=cfg.get("current_test", 5.0),
+                noise=False, max_iter=cfg.get("max_iter_simpeg", 150),
+            )
 
         def _med_factor(sol, ref):
             return float(10 ** np.median(
@@ -2543,6 +2617,16 @@ def run_pipeline(device="cuda"):
             "surrogate_peak_layer": int(np.argmax(result)),
             "true_peak_layer": int(np.argmax(true_model)),
             "forward_rmse_log10_vs_simpeg": fwd_rmse,
+            "simpeg_data": simpeg_data.tolist(),
+            "surrogate_data": fwd_pred.tolist(),
+            "surrogate_model_on_surr_data": result_sd.tolist(),
+            "surrogate_median_factor_on_surr_data": _med_factor(
+                result_sd, true_model),
+            "simpeg_model_on_surr_data": (simpeg_sd.tolist()
+                                          if simpeg_sd is not None else None),
+            "simpeg_median_factor_on_surr_data": (
+                _med_factor(simpeg_sd, true_model)
+                if simpeg_sd is not None else None),
         }
         benchmark.append(entry)
         line = (f"  [{name}] Surrogate: Faktor "
@@ -2552,7 +2636,16 @@ def run_pipeline(device="cuda"):
         if direct_result is not None:
             line += (f" | NN-direkt: Faktor "
                      f"{entry['direct_median_factor']:.2f}")
+        line += (f" | Inv auf Surr-Daten: Surrogate "
+                 f"{entry['surrogate_median_factor_on_surr_data']:.2f}")
+        if entry.get("simpeg_median_factor_on_surr_data") is not None:
+            line += (f", SimPEG "
+                     f"{entry['simpeg_median_factor_on_surr_data']:.2f}")
         print(line)
+
+    plot_comparisons(benchmark, thicknesses, times,
+                     output_prefix=os.path.join(
+                         run_dir, "tdem_dev" if DEV_MODE else "tdem_full"))
 
     print(f"\nPhase 3 abgeschlossen ({time.time() - t0:.1f}s)")
 
