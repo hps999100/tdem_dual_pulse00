@@ -15,7 +15,7 @@ Ablauf:
     alles als JSON gespeichert
   - Bild: Forward-Kurven + Inversionsprofile (wahr vs SimPEG-invertiert);
     falls --run-dir auf einen fertigen Surrogate-Lauf zeigt, werden Surrogate-
-    Forward/Inversion und InvNet als Vergleich ueberlagert
+    Forward/Inversion als Vergleich ueberlagert
 
 Aufruf:  python simpeg_reference.py [--n 5] [--seed 42] [--force]
          [--run-dir tdem_results/<lauf-id>] [--max-iter-simpeg 100]
@@ -157,8 +157,8 @@ def plot(data, times, thicknesses, run_dir=None, device="cuda"):
     samples = data["samples"]
     zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
 
-    # optional Surrogate/InvNet aus run_dir laden und fuer Vergleich invertieren
-    surr = inv_net = None
+    # optional Surrogate aus run_dir laden und fuer Vergleich invertieren
+    surr = None
     if run_dir and os.path.exists(os.path.join(run_dir, "surrogate_mlp_final.pth")):
         import torch
         cfg = dict(m.DEV_CONFIG)
@@ -170,17 +170,6 @@ def plot(data, times, thicknesses, run_dir=None, device="cuda"):
             os.path.join(run_dir, "surrogate_mlp_final.pth"), map_location=device))
         surr.to(device).eval()
         print(f"Surrogate geladen: {run_dir}")
-        inv_path = os.path.join(run_dir, "inversion_mlp_final.pth")
-        if os.path.exists(inv_path):
-            inv_norm = torch.load(os.path.join(run_dir, "inv_norm_stats.pth"),
-                                  map_location=device, weights_only=True)
-            inv_net = m.TDEMInversionMLP(len(times), len(samples[0]["model"]),
-                                         hidden_dims=cfg.get("inv_hidden_dims",
-                                                             [512, 512, 256]),
-                                         n_cond=2)
-            inv_net.load_state_dict(torch.load(inv_path, map_location=device))
-            inv_net.to(device).eval()
-            print(f"InvNet geladen: {run_dir}")
 
     fig, axes = plt.subplots(2, n, figsize=(4.5 * n, 9),
                              gridspec_kw={"height_ratios": [1, 1.4]})
@@ -220,13 +209,6 @@ def plot(data, times, thicknesses, run_dir=None, device="cuda"):
                              verbose=False)
             z, sv = m._model_to_depth_profile(res, thicknesses)
             ax.plot(sv, z, "r--", label="Surrogate-Inv")
-        if inv_net is not None:
-            dn = m.invert_direct(inv_net, inv_norm,
-                                 np.asarray(s["simpeg_dpred"]), times,
-                                 radius=r, current=c, device=device,
-                                 dead_time=inv.dead_time)
-            z, sv = m._model_to_depth_profile(dn, thicknesses)
-            ax.plot(sv, z, ":", color="orange", label="InvNet-direkt")
         ax.set_xscale("log")
         ax.invert_yaxis()
         ax.set_xlabel("sigma (S/m)")
