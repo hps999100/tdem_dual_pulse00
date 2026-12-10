@@ -134,6 +134,12 @@ DEV_CONFIG = {
     "inv_lr": 0.05,                          # Lernrate der Inversion
     "reg_weight": 0.001,                     # Tikhonov-Gewicht
 
+    # Phase-3-Testmodell: tiefes Floez fuer Abbildung/Inversion
+    "test_floez_z_top": 60.0,                # Oberkante Floez (m)
+    "test_floez_thickness": 1.0,             # Maechtigkeit (m)
+    "test_floez_sigma": 1.0,                 # Leitfaehigkeit Floez (S/m)
+    "test_floez_sigma_bg": 0.01,             # Nebengestein (S/m)
+
     # Phase 3D: Referenz-Inversion (SimPEG)
     "klassische_inversion": False,           # False = SimPEG-Referenz aus
                                              # (spart Minuten pro Lauf)
@@ -195,6 +201,12 @@ FULL_CONFIG = {
     "n_iterations": 500,
     "inv_lr": 0.05,
     "reg_weight": 0.001,                     # Tikhonov-Gewicht
+
+    # Phase-3-Testmodell: tiefes Floez fuer Abbildung/Inversion
+    "test_floez_z_top": 60.0,
+    "test_floez_thickness": 1.0,
+    "test_floez_sigma": 1.0,
+    "test_floez_sigma_bg": 0.01,
 
     # Phase 3D: Referenz-Inversion (SimPEG)
     "klassische_inversion": True,            # True = Referenz-Inversion mit
@@ -1595,6 +1607,40 @@ def make_background_model(thicknesses, seed=None):
     return sigma_model
 
 
+def make_deep_floez_model(thicknesses, z_top_m=60.0, thickness_m=1.0,
+                         sigma_zone=1.0, sigma_background=0.01):
+    """Testmodell mit Floez definierter Lage: leitfaehige Zone
+    [z_top, z_top+thickness] in widerstaendigem Nebengestein.
+
+    Umrechnung auf das feste Schichtraster: die Zelle, die das
+    Zonen-Zentrum enthaelt, erhaelt vollstaendig sigma_zone ("auf die
+    richtige Zelle umgerechnet"); weitere angeschnittene Zellen werden
+    flaechengewichtet gemittelt (arithmetisch in sigma). Liegt die Zone
+    ganz unterhalb des Rasters, erhaelt der Halbraum sigma_zone.
+
+    Rueckgabe: sigma_model (n_layer,) in S/m
+    """
+    boundaries = np.concatenate(([0.0], np.cumsum(thicknesses)))
+    centers = 0.5 * (boundaries[:-1] + boundaries[1:])
+    n_layer = len(thicknesses) + 1
+    sigma_model = np.full(n_layer, sigma_background)
+    lo, hi = z_top_m, z_top_m + thickness_m
+    for j in range(len(thicknesses)):
+        z0, z1 = boundaries[j], boundaries[j + 1]
+        overlap = max(0.0, min(hi, z1) - max(lo, z0))
+        frac = overlap / (z1 - z0)
+        if frac > 0.0:
+            sigma_model[j] = (frac * sigma_zone
+                              + (1.0 - frac) * sigma_background)
+    # Zelle mit Zonen-Zentrum bekommt die volle Leitfaehigkeit
+    j_star = int(np.argmin(np.abs(centers - 0.5 * (lo + hi))))
+    if lo < boundaries[-1]:
+        sigma_model[j_star] = sigma_zone
+    if lo > boundaries[-1]:
+        sigma_model[-1] = sigma_zone
+    return sigma_model
+
+
 def add_receiver_noise(responses, times, n_stacks=32,
                         noise_density_pt=20.0, sensor_bw_hz=None,
                         gain_error=0.002, seed=None):
@@ -2906,9 +2952,23 @@ def run_pipeline(device="cuda"):
           f"{int(np.sum(times < t_off['t_excl']))}/{len(times)} Kanaele "
           f"vor {t_off['t_excl'] * 1e6:.1f} us betroffen")
 
-    # Synthetische "Felddaten": Proxy-Modell fuer steilstehendes Graphitfloez
-    # (leitfaehige Zone in zufaelliger Tiefe, widerstaendiges Nebengestein)
-    true_model = make_test_model(thicknesses, seed=42)
+    # Synthetisches Testmodell: tiefes Floez (Lage in CONFIG), auf die
+    # richtige Rasterzelle umgerechnet; Abbildung zeigt wahr vs. invertiert
+    true_model = make_deep_floez_model(
+        thicknesses,
+        z_top_m=cfg.get("test_floez_z_top", 60.0),
+        thickness_m=cfg.get("test_floez_thickness", 1.0),
+        sigma_zone=cfg.get("test_floez_sigma", 1.0),
+        sigma_background=cfg.get("test_floez_sigma_bg", 0.01),
+    )
+    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
+    zl = int(np.argmax(true_model))
+    print(f"Testmodell tiefes Floez: z_top="
+          f"{cfg.get('test_floez_z_top', 60.0)} m, "
+          f"t={cfg.get('test_floez_thickness', 1.0)} m, "
+          f"sigma={cfg.get('test_floez_sigma', 1.0)} S/m -> Schicht {zl} "
+          f"({zb[zl]:.1f}-{zb[zl + 1]:.1f} m), Zell-sigma "
+          f"{true_model[zl]:.3f} S/m")
     field_data = run_1d_tdem_forward(
         thicknesses, true_model, times,
         src_location, rx_location,
