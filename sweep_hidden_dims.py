@@ -26,6 +26,17 @@ import torch
 
 import main_clean_00 as m
 
+# WICHTIG: Python importiert main_clean_00 aus dem Skript-Ordner. Wenn dort
+# eine alte Kopie liegt, fehlen Funktionen -> klarer Fehler statt Raetsel.
+print(f"main_clean_00 geladen von: {m.__file__}")
+for _fn in ("make_deep_floez_model", "train_surrogate_mlp",
+            "SurrogateInversion", "generate_training_data_1d"):
+    if not hasattr(m, _fn):
+        raise SystemExit(
+            f"main_clean_00 ist veraltet ({m.__file__} hat kein '{_fn}'). "
+            f"Bitte beide Dateien aktuell aus dem Repo nehmen (git pull) und "
+            f"aus dem Repo-Ordner starten: python sweep_hidden_dims.py")
+
 SWEEP = {
     "n_samples": 2000,                     # Proben nur fuer den Sweep
     "seed": 42,
