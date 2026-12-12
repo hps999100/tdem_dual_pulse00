@@ -717,10 +717,11 @@ def _draw_model_panel(ax, e, thicknesses, focus=None):
                                          thicknesses)
         ax.plot(s, z, "b:", lw=1.5, label="SimPEG")
     ax.set_xscale("log")
-    ax.invert_yaxis()
+    # KEIN invert_yaxis mehr: z ist negativ (Tiefe nach unten) -> ohne invert
+    # steht 0 m oben und die Tiefe waechst nach unten (Standard-Tiefenprofil)
     # Achse auf die reale Modelltiefe begrenzen (sonst zieht die graue Schattierung
     # frueher bis -1e4 die y-Achse auf 10 km, obwohl das Modell nur ~258 m tief ist)
-    ax.set_ylim(5.0, zbot * 1.03)
+    ax.set_ylim(zbot * 1.03, 5.0)
     ax.set_xlabel("sigma (S/m)")
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=7)

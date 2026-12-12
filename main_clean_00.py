@@ -1215,7 +1215,6 @@ def plot_results(true_model, true_thicknesses, inverted_model,
     ax.set_xlabel(r"Leitfaehigkeit $\sigma$ (S/m)")
     ax.set_ylabel("Tiefe (m)")
     ax.set_title("Modellvergleich" + title_suffix)
-    ax.invert_yaxis()
     ax.legend()
     ax.grid(True, alpha=0.3)
     if meta:
@@ -1793,7 +1792,6 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
                                            thicknesses)
             ax.plot(s, z, "r--", label="NN-Inv")
             ax.set_xscale("log")
-            ax.invert_yaxis()
             ax.set_title(f"seed {mm['seed']} ({mm['model_class']}, "
                          f"R={mm['radius_m']:.0f} m, I={mm['current_A']:.1f} A)",
                          fontsize=8)
@@ -1838,7 +1836,6 @@ def plot_comparisons(benchmark, thicknesses, output_prefix="tdem"):
                                            thicknesses)
             ax.plot(s, z, "b--", label="SimPEG-Inv")
         ax.set_xscale("log")
-        ax.invert_yaxis()
         ax.set_title(e["name"], fontsize=9)
         ax.set_xlabel("sigma (S/m)")
         ax.grid(True, alpha=0.3)

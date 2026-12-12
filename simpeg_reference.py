@@ -220,7 +220,7 @@ def plot(data, times, thicknesses, run_dir=None, device="cuda"):
             z, sv = m._model_to_depth_profile(dn, thicknesses)
             ax.plot(sv, z, "r--", label="NN-Inv")
         ax.set_xscale("log")
-        ax.invert_yaxis()
+        # KEIN invert_yaxis: z negativ -> 0 m oben, Tiefe nach unten
         ax.set_xlabel("sigma (S/m)")
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=8)
