@@ -347,13 +347,16 @@ def make_realistic_model(thicknesses, seed=None, sigma_range=(1e-4, 10.0)):
     """Realistischer Untergrund (wenige/keine harten Spruenge): glatter
     log10-sigma-Trend ueber die Tiefe + kleine glatte Schwankungen (~0.3 dex)
     + 0-2 duenne Anomalien (Floez-artig) ab ~8 m Tiefe.
+    Trendrichtung (oben->unten) per Zufall 50/50 -> unbasiert.
     Rueckgabe: (n_layer,) inkl. Halbraum, geclippt auf sigma_range."""
     rng = np.random.default_rng(seed)
     zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
     zc = 0.5 * (zb[:-1] + zb[1:])                    # Schichtmitten (n_layer-1)
     zc = np.append(zc, zb[-1] + thicknesses[-1])     # + Halbraum -> n_layer
-    s_top = 10 ** rng.uniform(-3.0, -1.0)
-    s_bot = 10 ** rng.uniform(-2.0, 0.5)
+    s_top = 10 ** rng.uniform(-3.0, 0.5)
+    s_bot = 10 ** rng.uniform(-3.0, 0.5)
+    if rng.uniform() < 0.5:  # unbasiert: 50 % Trend aufwaerts, 50 % abwaerts
+        s_top, s_bot = s_bot, s_top
     log_s = np.log10(s_top) + (np.log10(s_bot) - np.log10(s_top)) * zc / zc[-1]
     smooth = np.cumsum(rng.normal(0.0, 0.15, len(zc)))
     smooth -= np.linspace(smooth[0], smooth[-1], len(zc))
@@ -588,6 +591,7 @@ def _training_meta(n_samples, seed, sigma_range, radius, current, times,
         "n_samples": int(n_samples), "seed": int(seed),
         "sigma_range": [float(sigma_range[0]), float(sigma_range[1])],
         "frac_realistic": float(frac_realistic),
+        "model_gen": 2,               # Generator-Version (v2: realistischer Trend unbasiert 50/50)
         "radius": _rng(radius), "current": _rng(current),
         "n_times": int(len(times)),
         "src_location": np.asarray(src_location).tolist(),
@@ -598,7 +602,8 @@ def _training_meta(n_samples, seed, sigma_range, radius, current, times,
 
 
 def _meta_matches(old, new, keys=("n_samples", "seed", "sigma_range", "radius",
-                                 "current", "n_times", "frac_realistic")):
+                                 "current", "n_times", "frac_realistic",
+                                 "model_gen")):
     """True, wenn der Cache-Header `old` zu den aktuellen Parametern `new` passt."""
     for k in keys:
         if k not in old:
