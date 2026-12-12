@@ -83,7 +83,9 @@ for _fn in ("train_inversion_mlp", "invert_direct",
             f"Bitte beide Dateien aktuell aus dem Repo nehmen (git pull) und "
             f"aus dem Repo-Ordner starten: python sweep_hidden_dims.py")
 _NEED_KW = {"train_inversion_mlp": ("train_noise", "n_stacks_train",
-                                    "noise_floor_k", "loss_type")}
+                                    "noise_floor_k", "loss_type"),
+            "generate_training_data_1d": ("frac_realistic", "frac_anomaly",
+                                           "frac_jumpy")}
 for _fn, _kws in _NEED_KW.items():
     _miss = [k for k in _kws
              if k not in inspect.signature(getattr(m, _fn)).parameters]
@@ -108,6 +110,8 @@ SWEEP = {
     "train_noise": True,                   # Noise-Augmentation im Training
     "n_stacks_train": (256.0, 4096.0),    # n_stacks je Trainingsprobe (log-uniform)
     "noise_floor_k": 3.0,                  # Floor-Cut k*noise_dt (Training + Inferenz)
+    "frac_realistic_train": 0.60, "frac_anomaly_train": 0.05,
+    "frac_jumpy_train": 0.10,             # harte Spruenge/blockig im Sweep-Datensatz
     # Kandidaten: breit-flach vs. tief-schmal (siehe Diskussion)
     "hidden_dims_list": [
         [256, 256],
@@ -160,7 +164,10 @@ def main():
                     "sigma_range": [float(cfg["sigma_range"][0]),
                                     float(cfg["sigma_range"][1])],
                     "n_layer": n_layer, "n_times": len(times),
-                    "t_max_s": float(times[-1])}
+                    "t_max_s": float(times[-1]),
+                    "frac_realistic": SWEEP.get("frac_realistic_train", 0.60),
+                    "frac_anomaly": SWEEP.get("frac_anomaly_train", 0.05),
+                    "frac_jumpy": SWEEP.get("frac_jumpy_train", 0.10)}
         if meta_old is None or all(meta_old.get(k) == v
                                    for k, v in meta_now.items()):
             models, responses = d["models"], d["responses"]
@@ -179,8 +186,9 @@ def main():
             radius=cfg["radius"], current=cfg["current"],
             n_workers=cfg["n_workers"], seed=SWEEP["seed"],
             output_file=data_file,
-            frac_realistic=SWEEP.get("frac_realistic_train", 0.65),
+            frac_realistic=SWEEP.get("frac_realistic_train", 0.60),
             frac_anomaly=SWEEP.get("frac_anomaly_train", 0.05),
+            frac_jumpy=SWEEP.get("frac_jumpy_train", 0.10),
         )
 
     # Hold-out-Testindizes exakt wie in train_inversion_mlp (gleicher

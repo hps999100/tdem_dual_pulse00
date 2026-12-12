@@ -80,7 +80,8 @@ import inspect
 # (alte Kopie aus einem anderen Ordner -> klare Fehlermeldung statt TypeError)
 _NEED = {
     "run_1d_tdem_forward": (),
-    "generate_training_data_1d": ("frac_realistic", "frac_anomaly"),
+    "generate_training_data_1d": ("frac_realistic", "frac_anomaly",
+                                   "frac_jumpy"),
     "train_inversion_mlp": ("train_noise", "n_stacks_train", "noise_floor_k",
                             "loss_type"),
     "invert_direct": ("n_stacks", "noise_floor_k"),
@@ -97,6 +98,7 @@ _NEED = {
     "make_run_dir": (),
     "generate_random_1d_model": (),
     "make_realistic_model": (),
+    "make_jumpy_model": (),
 }
 for _fn, _kwargs in _NEED.items():
     if not hasattr(m, _fn):
@@ -126,8 +128,9 @@ DEV_CONFIG = {
     "n_times": 40, "t_max_s": 0.05,
     "n_samples": 500, "seed": 42, "split": (0.6, 0.2, 0.2),
     "sigma_range": (1e-4, 10.0),
-    "frac_realistic_train": 0.65,  # unbasiert-realistische Modelle (Trend 50/50)
-    "frac_anomaly_train": 0.05,      # starke Anomalien (Floez-artig); Rest = Zufall (30 %)
+    "frac_realistic_train": 0.60,  # unbasiert-realistische Modelle (Trend 50/50)
+    "frac_anomaly_train": 0.05,      # starke Anomalien (Floez-artig)
+    "frac_jumpy_train": 0.10,        # harte Spruenge/blockig (make_jumpy_model); Rest = Zufall (25 %)
     "radius": (10.0, 100.0), "current": (1.0, 20.0), "n_workers": None,
     "radius_test": 50.0, "current_test": 5.0,
     "test_geometries": [(50.0, 5.0)],   # Benchmark-Geometrien (R, I); DEV: nur 50 m / 5 A
@@ -179,8 +182,9 @@ FULL_CONFIG = {
     "n_times": 40, "t_max_s": 0.05,
     "n_samples": 500000, "seed": 42, "split": (0.6, 0.2, 0.2),
     "sigma_range": (1e-4, 10.0),
-    "frac_realistic_train": 0.65,  # unbasiert-realistische Modelle (Trend 50/50)
-    "frac_anomaly_train": 0.05,      # starke Anomalien (Floez-artig); Rest = Zufall (30 %)
+    "frac_realistic_train": 0.60,  # unbasiert-realistische Modelle (Trend 50/50)
+    "frac_anomaly_train": 0.05,      # starke Anomalien (Floez-artig)
+    "frac_jumpy_train": 0.10,        # harte Spruenge/blockig (make_jumpy_model); Rest = Zufall (25 %)
     "radius": (10.0, 100.0), "current": (1.0, 20.0), "n_workers": None,
     "radius_test": 20.0, "current_test": 5.0,
     "test_geometries": [(20.0, 5.0), (50.0, 5.0)],   # FULL: 20 m UND 50 m, jeweils I=5 A (DEV-vergleichbar)
@@ -1018,7 +1022,8 @@ def main():
         cache_json=m.training_cache_name(cfg["n_samples"], cfg["seed"],
                                         cfg["sigma_range"]),
         frac_realistic=cfg.get("frac_realistic_train", 0.0),
-        frac_anomaly=cfg.get("frac_anomaly_train", 0.0))
+        frac_anomaly=cfg.get("frac_anomaly_train", 0.0),
+        frac_jumpy=cfg.get("frac_jumpy_train", 0.0))
 
     # --- Phase 2: one-pass Inversions-NN (Warm-Start), 1 Mitglied
     print(f"\n--- Phase 2: one-pass NN (Warm-Start), {cfg['epochs']} Epochen ---")
