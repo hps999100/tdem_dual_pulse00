@@ -334,64 +334,73 @@ def validate_forward(C, thicknesses, times, src_location, rx_location,
 # =============================================================================
 # FFNN-Inversion: Adam-Schleife durch das torch-FF, Multi-Start als GPU-Batch
 # =============================================================================
-def invert_ffnn(C, data, times, radius, current, device,
-                dead_time=0.0, n_stacks=1024, noise_floor_k=3.0,
-                sigma_bounds=(1e-4, 10.0), n_starts=8, n_iter=300, lr=0.05,
-                reg_alpha_x=0.5, reg_alpha_s=0.01, w_clip=1e4,
-                m0_warm=None, seed=42, m_ref_log10=-2.0,
-                early_stop_patience=40, early_stop_tol=1e-4):
-    """ Iterative Inversion durch das exakte torch-FF (GPU, autograd).
+def invert_ffnn_multi(C, datas, times, radius, current, device,
+                     dead_time=0.0, n_stacks=1024, noise_floor_k=3.0,
+                     sigma_bounds=(1e-4, 10.0), n_starts=8, n_iter=300,
+                     lr=0.05, reg_alpha_x=0.5, reg_alpha_s=0.01, w_clip=1e4,
+                     m0_warm=None, seed=42, m_ref_log10=-2.0,
+                     early_stop_patience=40, early_stop_tol=1e-4):
+    """ FFNN-Inversion fuer M Sondierungen GLEICHER Geometrie in EINEM GPU-Batch.
 
-    Parameter mv = log10(sigma) je Schicht, (n_starts, n_layer), alle Starts
-    laufen parallel in EINEM Batch. Misfit im log10|dB/dt|-Raum, gewichtet mit
-    SNR^2 = (|dobs|/noise_dt)^2 (gedeckelt), Totzeit- + Rauschdecken-Kanaele
-    maskiert (Gewicht 0) - identisch zu invert_direct/SimPEG. Projektion auf
-    sigma_bounds nach jedem Schritt. Tikhonov: alpha_s*(m-m_ref)^2 +
-    alpha_x*Glaettung. m0_warm: Startwert fuer Start 0 (z. B. one-pass NN).
+    datas: (M, n_times) dB/dt. Alle M*n_starts Starts laufen parallel als eine
+    (M*n_starts, n_layer)-Parametermatrix - ein FF-Durchlauf fuer alle.
+    Gleiche Maske/Gewichtung wie invert_ffnn (Totzeit + Rauschdecke, SNR^2).
+    m0_warm: (M, n_layer) optionale Warm-Starts (z. B. one-pass NN).
 
-    Rueckgabe: dict mit sigma_best (n_layer,), sigma_all (n_starts, n_layer),
-    p16/p84 (aus den Starts, log10-Quantile), hist (Datenmisfit je Iteration),
-    loss_starts (finaler Datenmisfit je Start), runtime_s.
+    Rueckgabe: Liste von M dicts (gleiches Schema wie invert_ffnn);
+    runtime_s ist der Anteil am Batch (Gesamtzeit/M).
     """
     times = np.asarray(times, dtype=np.float64)
-    data = np.asarray(data, dtype=np.float64)
+    datas = np.atleast_2d(np.asarray(datas, dtype=np.float64))
+    M = datas.shape[0]
+    S = int(n_starts)
     n_layer = C["thicknesses"].shape[0] + 1
-    nd = m.compute_noise_dt(times, n_stacks=n_stacks)
+    nd = m.compute_noise_dt(times, n_stacks=n_stacks)              # (n_times,)
+    nd_M = np.broadcast_to(nd[None, :], datas.shape)
     _, mask = m._build_inv_features(
-        data[None, :], times, radii=np.array([radius]),
-        currents=np.array([current]), noise_dt=nd, noise_floor_k=noise_floor_k,
-        dead_time=dead_time, return_mask=True)
-    mask = mask[0]
-    snr2 = (np.abs(data) / np.maximum(nd, 1e-300)) ** 2
+        datas, times, radii=np.full(M, float(radius)),
+        currents=np.full(M, float(current)), noise_dt=nd_M,
+        noise_floor_k=noise_floor_k, dead_time=dead_time, return_mask=True)
+    snr2 = (np.abs(datas) / np.maximum(nd_M, 1e-300)) ** 2
     w = np.where(mask, np.minimum(snr2, w_clip), 0.0)
-    if w[mask].size and w[mask].mean() > 0:
-        w = w / w[mask].mean()
-    w_t = torch.as_tensor(w, dtype=torch.float64, device=device)
-    dobs_t = torch.as_tensor(np.log10(np.abs(data) + 1e-300),
-                            dtype=torch.float64, device=device)
+    for i in range(M):  # pro Modell auf mittlere Gewichtung 1 normieren
+        mi_ = mask[i]
+        if w[i][mi_].size and w[i][mi_].mean() > 0:
+            w[i] = w[i] / w[i][mi_].mean()
+    w_t = torch.as_tensor(w, dtype=torch.float64, device=device)    # (M, n_times)
+    dobs_t = torch.as_tensor(np.log10(np.abs(datas) + 1e-300),
+                              dtype=torch.float64, device=device)
     m_ref = torch.as_tensor(m_ref_log10, dtype=torch.float64, device=device)
 
-    # Multi-Start: Start 0 = warm (falls gegeben), Rest = warm + Rauschen bzw. log-uniform
+    # Multi-Start: pro Modell Start 0 = warm (falls gegeben), Rest jitter/random
     rng = np.random.default_rng(seed)
     lo, hi = np.log10(sigma_bounds[0]), np.log10(sigma_bounds[1])
-    init = rng.uniform(lo, hi, size=(n_starts, n_layer))
+    init = rng.uniform(lo, hi, size=(M * S, n_layer))
     if m0_warm is not None:
-        m0 = np.clip(np.log10(np.asarray(m0_warm, dtype=np.float64)), lo, hi)
-        init[0] = m0
-        n_jit = max(1, n_starts // 2)
-        init[1:n_jit] = np.clip(m0[None, :] + rng.normal(0.0, 0.3, (n_jit - 1, n_layer)), lo, hi)
+        m0_all = np.clip(np.log10(np.atleast_2d(
+            np.asarray(m0_warm, dtype=np.float64))), lo, hi)       # (M, n_layer)
+        n_jit = max(1, S // 2)
+        for i in range(M):
+            init[i * S] = m0_all[i]
+            init[i * S + 1: i * S + n_jit] = np.clip(
+                m0_all[i][None, :]
+                + rng.normal(0.0, 0.3, (n_jit - 1, n_layer)), lo, hi)
     mv = torch.tensor(init, dtype=torch.float64, device=device,
                       requires_grad=True)
 
     opt = torch.optim.Adam([mv], lr=lr)
-    hist, loss_starts = [], None
+    hist = []
     best_loss, no_improve = float("inf"), 0
     t0 = time.time()
+    w_rep = w_t.repeat_interleave(S, dim=0)          # (M*S, n_times)
+    dobs_rep = dobs_t.repeat_interleave(S, dim=0)
+    wsum_rep = w_rep.sum(dim=1).clamp_min(1e-30)
     for it in range(n_iter):
         opt.zero_grad()
-        dpred = ff_forward_torch(mv * LN10, C)             # ln(sigma) -> FF
-        res = torch.log10(dpred.abs() + 1e-300) - dobs_t  # (B, n_times)
-        loss_d = (w_t * res ** 2).sum() / w_t.sum().clamp_min(1e-30)
+        dpred = ff_forward_torch(mv * LN10, C)       # (M*S, n_times) - ein FF-Batch
+        res = torch.log10(dpred.abs() + 1e-300) - dobs_rep
+        loss_d_all = (w_rep * res ** 2).sum(dim=1) / wsum_rep   # (M*S,)
+        loss_d = loss_d_all.mean()
         loss_r = (reg_alpha_s * (mv - m_ref) ** 2).mean() \
             + reg_alpha_x * (torch.diff(mv, dim=1) ** 2).mean()
         loss = loss_d + loss_r
@@ -400,37 +409,48 @@ def invert_ffnn(C, data, times, radius, current, device,
         with torch.no_grad():
             mv.clamp_(lo, hi)
         hist.append(float(loss_d.detach().cpu()))
-        # Early Stopping: abbrechen, wenn der Datenmisfit nicht mehr sinkt
         if hist[-1] < best_loss * (1.0 - early_stop_tol):
             best_loss, no_improve = hist[-1], 0
         else:
             no_improve += 1
         if no_improve >= early_stop_patience:
-            print(f"    FFNN early stop nach iter {it+1}/{n_iter} "
+            print(f"    FFNN-Batch early stop nach iter {it+1}/{n_iter} "
                   f"(Misfit {best_loss:.4f})")
             break
         if (it + 1) % 50 == 0 or it == 0:
-            print(f"    FFNN iter {it+1}/{n_iter}: Datenmisfit(log)={hist[-1]:.4f}")
+            print(f"    FFNN-Batch iter {it+1}/{n_iter}: Misfit(log, Mittel "
+                  f"ueber {M*S} Starts)={hist[-1]:.4f}")
     runtime = time.time() - t0
     with torch.no_grad():
         dpred = ff_forward_torch(mv * LN10, C)
-        res = torch.log10(dpred.abs() + 1e-300) - dobs_t
-        loss_starts = ((w_t * res ** 2).sum(dim=1)
-                       / w_t.sum().clamp_min(1e-30)).cpu().numpy()
-    best = int(np.argmin(loss_starts))
-    m_all = mv.detach().cpu().numpy()
-    log_all = m_all  # log10 sigma
-    return {
-        "sigma_best": 10.0 ** m_all[best],
-        "sigma_all": 10.0 ** m_all,
-        "p16": 10.0 ** np.percentile(log_all, 16, axis=0),
-        "p84": 10.0 ** np.percentile(log_all, 84, axis=0),
-        "best_start": best,
-        "loss_starts": loss_starts.tolist(),
-        "hist": hist,
-        "runtime_s": runtime,
-        "n_usable_channels": int(mask.sum()),
-    }
+        res = torch.log10(dpred.abs() + 1e-300) - dobs_rep
+        loss_starts_all = ((w_rep * res ** 2).sum(dim=1)
+                           / wsum_rep).cpu().numpy().reshape(M, S)
+    m_all = mv.detach().cpu().numpy().reshape(M, S, n_layer)   # log10 sigma
+    print(f"  FFNN-Batch fertig: {M} Modelle x {S} Starts = {M*S} Inversionen "
+          f"in {runtime:.1f} s ({runtime/max(M,1)*1e3:.0f} ms pro Modell)")
+    out = []
+    for i in range(M):
+        best = int(np.argmin(loss_starts_all[i]))
+        log_all = m_all[i]
+        out.append({
+            "sigma_best": 10.0 ** m_all[i][best],
+            "sigma_all": 10.0 ** m_all[i],
+            "p16": 10.0 ** np.percentile(log_all, 16, axis=0),
+            "p84": 10.0 ** np.percentile(log_all, 84, axis=0),
+            "best_start": best,
+            "loss_starts": loss_starts_all[i].tolist(),
+            "hist": hist,
+            "runtime_s": runtime / max(M, 1),
+            "n_usable_channels": int(mask[i].sum()),
+        })
+    return out
+
+
+def invert_ffnn(C, data, times, radius, current, device, **kw):
+    """ Einzel-Sondierung (Wrapper um invert_ffnn_multi mit M=1). """
+    return invert_ffnn_multi(C, np.asarray(data, dtype=np.float64)[None, :],
+                             times, radius, current, device, **kw)[0]
 
 
 # =============================================================================
@@ -443,8 +463,9 @@ def _med_factor(sol, ref):
 def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   src_location, rx_location, radius_test, current_test,
                   device, run_dir):
-    """ Kanonische Modelle (Halbraum, 2-Schicht, Floez): SimPEG-Forward + Rauschen,
-    dann invertieren: one-pass NN, FFNN kalt, FFNN warm (Start aus NN), SimPEG-Ref.
+    """ Kanonische + Zufalls-Modelle: SimPEG-Forward (+Rauschen), dann
+    one-pass NN pro Modell, FFNN kalt/warm als EIN GPU-Batch ueber alle
+    Modelle (gleiche Geometrie -> gleiche Konstanten C), SimPEG-Ref gecached.
     """
     n_layer = len(thicknesses) + 1
     t_off = m.turnoff_exclusion_time(radius_test, current_test)
@@ -470,7 +491,9 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
         seed_i = int(cfg["seed"]) + 100 + i
         test_models.append((f"Zufall seed={seed_i}",
                             m.make_background_model(thicknesses, seed=seed_i)))
-    out = []
+
+    # Daten + one-pass NN pro Modell
+    names, true_models, datas, field_datas, nn_models, t_nns = [], [], [], [], [], []
     for mi, (name, true_model) in enumerate(test_models):
         field_data = m.run_1d_tdem_forward(
             thicknesses, true_model, times, src_location, rx_location,
@@ -479,7 +502,6 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
         if cfg.get("benchmark_noise", True):
             data = m.add_receiver_noise(field_data.copy(), times,
                                         n_stacks=n_stacks, seed=cfg["seed"] + mi)
-        # 1) one-pass NN
         t0 = time.time()
         nn_model = m.invert_direct(
             inv_model, inv_norm, data, times, radius=radius_test,
@@ -487,68 +509,69 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
             sigma_bounds=tuple(cfg["sigma_range"]), n_stacks=n_stacks,
             noise_floor_k=nfk)
         t_nn = time.time() - t0
-        # 2) FFNN kalt + 3) FFNN warm
-        r_cold = invert_ffnn(C, data, times, radius_test, current_test,
-                              device, dead_time=te, n_stacks=n_stacks,
-                              noise_floor_k=nfk,
-                              sigma_bounds=tuple(cfg["sigma_range"]),
-                              n_starts=cfg["n_starts"], n_iter=cfg["n_iter"],
-                              lr=cfg["inv_lr"], reg_alpha_x=cfg["reg_alpha_x"],
-                              reg_alpha_s=cfg["reg_alpha_s"],
-                              w_clip=cfg["w_clip"], m0_warm=None,
-                              seed=cfg["seed"] + mi,
-                              early_stop_patience=cfg.get("early_stop_patience", 40),
-                              early_stop_tol=cfg.get("early_stop_tol", 1e-4))
-        r_warm = invert_ffnn(C, data, times, radius_test, current_test,
-                             device, dead_time=te, n_stacks=n_stacks,
-                             noise_floor_k=nfk,
-                             sigma_bounds=tuple(cfg["sigma_range"]),
-                             n_starts=cfg["n_starts"], n_iter=cfg["n_iter"],
-                             lr=cfg["inv_lr"], reg_alpha_x=cfg["reg_alpha_x"],
-                             reg_alpha_s=cfg["reg_alpha_s"],
-                             w_clip=cfg["w_clip"], m0_warm=nn_model,
-                             seed=cfg["seed"] + mi,
-                             early_stop_patience=cfg.get("early_stop_patience", 40),
-                             early_stop_tol=cfg.get("early_stop_tol", 1e-4))
-        # 4) SimPEG-Referenz (gecached)
-        sp_model = None
-        t_sp = None
+        names.append(name); true_models.append(true_model)
+        datas.append(data); field_datas.append(field_data)
+        nn_models.append(nn_model); t_nns.append(t_nn)
+    datas = np.array(datas)
+    nn_models = np.array(nn_models)
+
+    # FFNN kalt + warm als je EIN Batch ueber alle Modelle
+    common = dict(dead_time=te, n_stacks=n_stacks, noise_floor_k=nfk,
+                  sigma_bounds=tuple(cfg["sigma_range"]), n_starts=cfg["n_starts"],
+                  n_iter=cfg["n_iter"], lr=cfg["inv_lr"],
+                  reg_alpha_x=cfg["reg_alpha_x"], reg_alpha_s=cfg["reg_alpha_s"],
+                  w_clip=cfg["w_clip"], seed=cfg["seed"],
+                  early_stop_patience=cfg.get("early_stop_patience", 40),
+                  early_stop_tol=cfg.get("early_stop_tol", 1e-4))
+    print(f"  FFNN kalt: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
+    r_cold = invert_ffnn_multi(C, datas, times, radius_test, current_test,
+                              device, m0_warm=None, **common)
+    print(f"  FFNN warm: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
+    r_warm = invert_ffnn_multi(C, datas, times, radius_test, current_test,
+                              device, m0_warm=nn_models, **common)
+
+    # SimPEG-Referenz pro Modell (gecached) + Ergebnisse assemblieren
+    out = []
+    for mi, name in enumerate(names):
+        true_model = true_models[mi]
+        sp_model, t_sp = None, None
         if cfg.get("klassische_inversion", True):
             skey = (f"ffnn:{name}:r{radius_test:.3f}:i{current_test:.3f}"
                     f":mi{cfg['max_iter_simpeg']}:st{n_stacks}"
                     f":te{te:.3e}:nk{nfk:.1f}")
             t0 = time.time()
             sp_model, _ = m.simpeg_inv_cached(
-                thicknesses, times, data, radius_test, current_test, skey,
+                thicknesses, times, datas[mi], radius_test, current_test, skey,
                 noise_dt=nd, noise=True, max_iter=cfg["max_iter_simpeg"],
                 dead_time=te, noise_floor_k=nfk)
             t_sp = time.time() - t0
-        entry = {
+        e = {
             "name": name, "true_model": true_model.tolist(),
-            "data": data.tolist(), "field_data": field_data.tolist(),
-            "t_excl_s": te, "n_usable_channels": r_warm["n_usable_channels"],
-            "nn_model": nn_model.tolist(), "nn_factor": _med_factor(nn_model, true_model),
-            "nn_time_s": t_nn,
-            "ffnn_cold_factor": _med_factor(r_cold["sigma_best"], true_model),
-            "ffnn_warm_model": r_warm["sigma_best"].tolist(),
-            "ffnn_warm_p16": r_warm["p16"].tolist(),
-            "ffnn_warm_p84": r_warm["p84"].tolist(),
-            "ffnn_warm_factor": _med_factor(r_warm["sigma_best"], true_model),
-            "ffnn_cold_time_s": r_cold["runtime_s"],
-            "ffnn_warm_time_s": r_warm["runtime_s"],
-            "ffnn_hist": r_warm["hist"],
+            "data": datas[mi].tolist(), "field_data": field_datas[mi].tolist(),
+            "t_excl_s": te, "n_usable_channels": r_warm[mi]["n_usable_channels"],
+            "nn_model": nn_models[mi].tolist(),
+            "nn_factor": _med_factor(nn_models[mi], true_model),
+            "nn_time_s": t_nns[mi],
+            "ffnn_cold_factor": _med_factor(r_cold[mi]["sigma_best"], true_model),
+            "ffnn_warm_model": r_warm[mi]["sigma_best"].tolist(),
+            "ffnn_warm_p16": r_warm[mi]["p16"].tolist(),
+            "ffnn_warm_p84": r_warm[mi]["p84"].tolist(),
+            "ffnn_warm_factor": _med_factor(r_warm[mi]["sigma_best"], true_model),
+            "ffnn_cold_time_s": r_cold[mi]["runtime_s"],
+            "ffnn_warm_time_s": r_warm[mi]["runtime_s"],
+            "ffnn_hist": r_warm[mi]["hist"],
         }
         if sp_model is not None:
-            entry["simpeg_model"] = sp_model.tolist()
-            entry["simpeg_factor"] = _med_factor(sp_model, true_model)
-            entry["simpeg_time_s"] = t_sp
-        out.append(entry)
-        print(f"  [{name}] NN one-pass: Faktor {entry['nn_factor']:.2f} "
-              f"({t_nn*1e3:.1f} ms) | FFNN kalt: {entry['ffnn_cold_factor']:.2f} "
-              f"({r_cold['runtime_s']*1e3:.0f} ms) | FFNN warm: "
-              f"{entry['ffnn_warm_factor']:.2f} ({r_warm['runtime_s']*1e3:.0f} ms)"
-              + (f" | SimPEG: {entry['simpeg_factor']:.2f} "
-                 f"({t_sp:.1f} s)" if sp_model is not None else ""))
+            e["simpeg_model"] = sp_model.tolist()
+            e["simpeg_factor"] = _med_factor(sp_model, true_model)
+            e["simpeg_time_s"] = t_sp
+        out.append(e)
+        print(f"  [{name}] NN one-pass: Faktor {e['nn_factor']:.2f} "
+              f"({t_nns[mi]*1e3:.1f} ms) | FFNN kalt: {e['ffnn_cold_factor']:.2f} "
+              f"| FFNN warm: {e['ffnn_warm_factor']:.2f} "
+              f"(Batch-Anteil {r_warm[mi]['runtime_s']*1e3:.0f} ms)"
+              + (f" | SimPEG: {e['simpeg_factor']:.2f} ({t_sp:.1f} s)"
+                 if sp_model is not None else ""))
     return out
 
 
