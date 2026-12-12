@@ -33,6 +33,12 @@
 #    - optional Noise-Augmentation im Training mit variablem n_stacks
 #      (on-the-fly, geseeded), damit das NN verschiedene Stacking-Level
 #      verkraftet
+# 6. Totzeit-Maske konsistent im TRAINING anwenden: Phase-1-Kurven sind
+#    reine SimPEG-Post-Off-Antworten (kein Hardware-Totzeit-Artefakt),
+#    aber invert_direct nullt Kanaele t < t_excl -> train/inference-
+#    Mismatch an den fruehen Kanaelen. Loesung: pro Trainingsprobe die
+#    Kanaele t < turnoff_exclusion_time(R_i, I_i) in _build_inv_features
+#    ebenfalls nullen, damit Training und Inferenz dieselbe Maske sehen.
 # =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
@@ -199,7 +205,7 @@ FULL_CONFIG = {
     "n_layer": 13,
 
     # Phase 1: Datengenerierung
-    "n_samples": 100000,
+    "n_samples": 500000,                   # 500k: bessere Tail-Abdeckung
     "n_times": 25,
     "sigma_range": (1e-4, 10.0),
     "n_workers": None,
