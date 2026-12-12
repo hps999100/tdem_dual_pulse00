@@ -95,6 +95,7 @@ DEV_CONFIG = {
     "sigma_range": (1e-4, 10.0),
     "radius": (10.0, 100.0), "current": (1.0, 20.0), "n_workers": None,
     "radius_test": 50.0, "current_test": 5.0,
+    "test_geometries": [(50.0, 5.0)],   # Benchmark-Geometrien (R, I); DEV: nur 50 m / 5 A
     # Phase 2: one-pass Inversions-NN (nur fuer Warm-Start, 1 Mitglied)
     "inv_hidden_dims": [128, 128, 128, 128],
     "epochs": 250, "batch_size": 256, "lr": 1e-3,
@@ -139,6 +140,7 @@ FULL_CONFIG = {
     "sigma_range": (1e-4, 10.0),
     "radius": (10.0, 100.0), "current": (1.0, 20.0), "n_workers": None,
     "radius_test": 20.0, "current_test": 5.0,
+    "test_geometries": [(20.0, 5.0), (50.0, 5.0)],   # FULL: 20 m UND 50 m, jeweils I=5 A (DEV-vergleichbar)
     "inv_hidden_dims": [128] * 8,
     "epochs": 300, "batch_size": 2048, "lr": 2e-3,
     "train_noise": True, "n_stacks_train": (256.0, 4096.0),
@@ -659,7 +661,9 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                 dead_time=te, noise_floor_k=nfk)
             t_sp = time.time() - t0
         e = {
-            "name": name, "true_model": true_model.tolist(),
+            "name": name, "radius_m": float(radius_test),
+            "current_A": float(current_test),
+            "true_model": true_model.tolist(),
             "data": datas[mi].tolist(), "field_data": field_datas[mi].tolist(),
             "t_excl_s": te, "n_usable_channels": r_warm[mi]["n_usable_channels"],
             "nn_model": nn_models[mi].tolist(),
@@ -857,9 +861,17 @@ def main():
               f"VRAM: {torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB")
     cfg = dict(CONFIG)
     mode = "DEV" if DEV_MODE else "FULL"
-    if isinstance(cfg.get("radius"), (tuple, list)):
-        cfg["radius_test"] = min(cfg["radius_test"], 0.8 * cfg["radius"][1])
-        print(f"radius_test auf {cfg['radius_test']:.1f} m geklemmt (80 %)")
+    # Benchmark-Geometrien: Liste von (R, I); Fallback = alte Einzel-Keys.
+    # R wird auf 80 % des Trainingsbereichs geklemmt (wie bisher).
+    geoms = cfg.get("test_geometries") or \
+        [(cfg["radius_test"], cfg["current_test"])]
+    rmax = 0.8 * cfg["radius"][1] if isinstance(cfg.get("radius"), (tuple, list)) \
+        else float("inf")
+    geoms = [(min(float(r), rmax), float(i)) for r, i in geoms]
+    if any(r >= rmax - 1e-12 for r, _ in geoms) and np.isfinite(rmax):
+        print(f"radius_test auf <= {rmax:.1f} m geklemmt (80 % von "
+              f"{cfg['radius'][1]:.0f} m, innen im Trainingsbereich)")
+    cfg["radius_test"], cfg["current_test"] = geoms[0]  # Fallback-Keys
     run_dir = m.make_run_dir()
     t0 = time.time()
     print("=" * 60)
@@ -873,12 +885,12 @@ def main():
     thicknesses = m.make_fixed_layer_mesh(
         z_multiplier=cfg["z_multiplier"], first_layer=cfg["first_layer"],
         z_max=cfg["z_max"])
-    radius_test, current_test = cfg["radius_test"], cfg["current_test"]
-
-    # Nur-Forward-Modus: --forward-only ueberspringt Datensatz/NN/Benchmark
+    # Nur-Forward-Modus: --forward-only ueberspringt Datensatz/NN/Benchmark,
+    # laeuft aber ueber ALLE Test-Geometrien
     if "--forward-only" in sys.argv:
-        run_forward_only(cfg, run_dir, device, thicknesses, times,
-                         src_location, rx_location, radius_test, current_test)
+        for r, i in geoms:
+            run_forward_only(cfg, run_dir, device, thicknesses, times,
+                             src_location, rx_location, r, i)
         return
 
     # --- Phase 1: Trainingsdaten (Cache -> kein SimPEG-Neulauf, wenn vorhanden)
@@ -909,43 +921,52 @@ def main():
                os.path.join(run_dir, "inversion_mlp_final.pth"))
     print(f"  test-RMSE log10(sigma) = {metrics['test_rmse_log10_sigma']:.4f}")
 
-    # --- Phase 3: torch-Forward-Kontstanten + Validierung gegen SimPEG
-    print("\n--- Phase 3: exakter torch-FF (GPU) bauen + validieren ---")
-    sim = build_simpeg_sim(thicknesses, times, src_location, rx_location,
-                          radius_test, current_test)
-    C = extract_forward_constants(sim, device)
-    print(f"  Konstanten: n_freq={C['freqs'].shape[0]}, "
-          f"n_lambdas={C['lambs'].shape[0]}, n_times={C['As'].shape[0]}, "
-          f"n_layer={C['thicknesses'].shape[0] + 1}")
-    fwd_err = validate_forward(C, thicknesses, times, src_location,
-                                rx_location, radius_test, current_test,
-                                n_check=cfg["n_check_forward"], device=device,
-                                out_prefix=os.path.join(
-                                    run_dir, "ffnn_forward_validation"))
+    # --- Phase 3+4 PRO Test-Geometrie (FF-Konstanten C haengen von R/I ab!)
+    # NN one-pass ist geometrie-unspecifisch (Features log10 R/I), daher nur 1x.
+    benchmarks, fwd_errs = {}, {}
+    for r, i in geoms:
+        gkey = f"r{r:.1f}_i{i:.1f}"
+        print(f"\n--- Phase 3+4: Geometrie R={r:.1f} m, I={i:.1f} A ---")
+        sim = build_simpeg_sim(thicknesses, times, src_location, rx_location,
+                              r, i)
+        C = extract_forward_constants(sim, device)
+        print(f"  Konstanten: n_freq={C['freqs'].shape[0]}, "
+              f"n_lambdas={C['lambs'].shape[0]}, n_times={C['As'].shape[0]}, "
+              f"n_layer={C['thicknesses'].shape[0] + 1}")
+        fwd_err = validate_forward(
+            C, thicknesses, times, src_location, rx_location, r, i,
+            n_check=cfg["n_check_forward"], device=device,
+            out_prefix=os.path.join(run_dir,
+                                    f"ffnn_forward_validation_{gkey}"))
+        fwd_errs[gkey] = fwd_err
+        print("\n--- Phase 4: Benchmark (NN one-pass vs FFNN kalt/warm "
+              "vs SimPEG) ---")
+        benchmarks[gkey] = run_benchmark(
+            cfg, C, inv_model, inv_norm, thicknesses, times,
+            src_location, rx_location, r, i, device, run_dir)
+        plot_benchmark(benchmarks[gkey], thicknesses, C, times, r, i, device,
+                       os.path.join(run_dir, f"ffnn_{gkey}"),
+                       n_stacks=cfg["n_stacks"],
+                       focus=(cfg.get("focus_top_m", 0.0),
+                              cfg.get("focus_bottom_m", 1e9)))
 
-    # --- Phase 4: Benchmark
-    print("\n--- Phase 4: Benchmark (NN one-pass vs FFNN kalt/warm vs SimPEG) ---")
-    benchmark = run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
-                              src_location, rx_location, radius_test,
-                              current_test, device, run_dir)
-
+    first_key = f"r{geoms[0][0]:.1f}_i{geoms[0][1]:.1f}"
     summary = {
         "mode": mode, "config": {k: (list(v) if isinstance(v, tuple) else v)
                                 for k, v in cfg.items()},
-        "forward_validation_max_rel_err": fwd_err,
+        "test_geometries": [[r, i] for r, i in geoms],
+        "forward_validation_max_rel_err": fwd_errs,
         "inv_test_rmse_log10_sigma": metrics["test_rmse_log10_sigma"],
-        "benchmark": benchmark,
+        "benchmarks": benchmarks,
+        # abwaertskompatibel: "benchmark" = erste Geometrie
+        "benchmark": benchmarks[first_key],
         "total_runtime_s": round(time.time() - t0, 1),
     }
     with open(os.path.join(run_dir, "ffnn_results.json"), "w",
               encoding="utf-8") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
-    print(f"Ergebnisse: {os.path.join(run_dir, 'ffnn_results.json')}")
-    plot_benchmark(benchmark, thicknesses, C, times, radius_test,
-                   current_test, device, os.path.join(run_dir, "ffnn"),
-                   n_stacks=cfg["n_stacks"],
-                   focus=(cfg.get("focus_top_m", 0.0),
-                          cfg.get("focus_bottom_m", 1e9)))
+    print(f"Ergebnisse: {os.path.join(run_dir, 'ffnn_results.json')} "
+          f"(pro Geometrie: benchmarks['{first_key}'], ...)")
     print(f"\nGesamtlaufzeit: {time.time() - t0:.1f} s")
 
 
