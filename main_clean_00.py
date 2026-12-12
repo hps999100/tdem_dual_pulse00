@@ -277,7 +277,9 @@ FULL_CONFIG = {
     "split": (0.6, 0.2, 0.2),                # Learning / Validation / Testing
     "radius": (10.0, 100.0),                 # konditioniert (Bereich)
     "current": (1.0, 20.0),
-    "radius_test": 20.0,                     # Geometrie fuer die Phase-3-
+    "radius_test": 50.0,                     # wie DEV: 50 m / 5 A (Benchmark-
+                                             # Geometrie); FFNN-FULL testet zusaetzlich
+                                             # 20 m via test_geometries
     "current_test": 5.0,                     # Tests (Skalar, im Bereich)
 
     # Phase 2: Inversions-NN trainieren
