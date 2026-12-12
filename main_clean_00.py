@@ -175,7 +175,8 @@ DEV_CONFIG = {
     "n_samples": 500,                        # Trainingsproben (DEV: klein fuer schnelles Testen)
     "n_times": 25,                           # Zeitkanaele 1e-5 bis 20e-3 s
     "sigma_range": (1e-4, 10.0),             # Leitfaehigkeit S/m (log-uniform; 1e-4 kommt in der Natur vor)
-    "frac_realistic_train": 0.6,          # Anteil glatter realistischer Modelle im Training (Rest Zufall)
+    "frac_realistic_train": 0.65,         # unbasiert-realistische Modelle (Trend 50/50)
+    "frac_anomaly_train": 0.05,           # starke Anomalien (Floez-artig); Rest = Zufall (30 %)
     "n_workers": None,                       # CPU-Kerne (None = automatisch)
     # Reproduzierbarkeit + Data Partitioning:
     "seed": 42,                              # Seed fuer Datengenerierung
@@ -246,7 +247,8 @@ FULL_CONFIG = {
     "n_samples": 500000,                   # 500k: bessere Tail-Abdeckung
     "n_times": 25,
     "sigma_range": (1e-4, 10.0),
-    "frac_realistic_train": 0.6,          # Anteil realistischer Modelle im Training
+    "frac_realistic_train": 0.65,         # unbasiert-realistische Modelle
+    "frac_anomaly_train": 0.05,           # starke Anomalien; Rest = Zufall (30 %)
     "n_workers": None,
     "seed": 42,                              # Seed Datengenerierung + Split
     "split": (0.6, 0.2, 0.2),                # Learning / Validation / Testing
@@ -365,6 +367,20 @@ def make_realistic_model(thicknesses, seed=None, sigma_range=(1e-4, 10.0)):
     for _ in range(n_an):
         k = int(rng.integers(3, len(zc) - 1))
         log_s[k] += rng.uniform(0.5, 1.5)           # +0.5..1.5 dex lokal
+    return np.clip(10 ** log_s, sigma_range[0], sigma_range[1])
+
+
+def make_anomaly_model(thicknesses, seed=None, sigma_range=(1e-4, 10.0)):
+    """Realistischer Hintergrund + 2-4 STAERKERE Anomalien (z. B. Graphit-Floez):
+    +-0.8..2.5 dex lokal, leitfaehig oder widerstaendig.
+    Rueckgabe: (n_layer,) inkl. Halbraum, geclippt auf sigma_range."""
+    rng = np.random.default_rng(seed)
+    base = make_realistic_model(thicknesses, seed=seed, sigma_range=sigma_range)
+    log_s = np.log10(base)
+    n_an = int(rng.integers(2, 5))              # 2-4 starke Anomalien
+    for _ in range(n_an):
+        k = int(rng.integers(2, len(log_s) - 1))
+        log_s[k] += rng.uniform(0.8, 2.5) * rng.choice([-1.0, 1.0])
     return np.clip(10 ** log_s, sigma_range[0], sigma_range[1])
 
 
@@ -508,9 +524,9 @@ def _forward_worker(args):
     Wird von multiprocessing.Pool aufgerufen; alle noetigen Parameter
     kommen ueber args (Global _WORKER_ARGS wird von jedem Worker gesetzt).
 
-    Trainingsmodelle: mit Wahrscheinlichkeit frac_realistic ein
-    realistisches Modell (make_realistic_model), sonst rein zufaellig
-    log-uniform je Schicht (generate_random_1d_model).
+    Trainingsmodelle: u<frac_anomaly -> make_anomaly_model (starke Anomalien),
+    u<frac_anomaly+frac_realistic -> make_realistic_model, sonst rein
+    zufaellig log-uniform je Schicht (generate_random_1d_model).
 
     radius/current: wenn als Bereich (min, max) gegeben, wird JE PROBE
     ein Radius/Strom log-uniform gezogen (parametrisiertes Surrogate);
@@ -523,7 +539,7 @@ def _forward_worker(args):
         raise RuntimeError("Worker-Argumente nicht initialisiert")
     (thicknesses, times, src_location, rx_location,
      sigma_range, radius_arg, current_arg, n_layer, block_size,
-     frac_realistic) = _WORKER_ARGS
+     frac_realistic, frac_anomaly) = _WORKER_ARGS
 
     def _draw(param, rng):
         """Skalar -> fix; Tupel -> log-uniform aus dem Bereich."""
@@ -540,7 +556,13 @@ def _forward_worker(args):
     radii_block = []
     currents_block = []
     for _ in range(block_size):
-        if frac_realistic > 0.0 and rng.uniform() < frac_realistic:
+        u = rng.uniform()
+        if frac_anomaly > 0.0 and u < frac_anomaly:
+            # starke Anomalien (Floez-artig): Hintergrund + 2-4x +-0.8..2.5 dex
+            sigma_model = make_anomaly_model(
+                thicknesses, seed=int(rng.integers(1 << 31)),
+                sigma_range=sigma_range)
+        elif u < frac_anomaly + frac_realistic:
             sigma_model = make_realistic_model(
                 thicknesses, seed=int(rng.integers(1 << 31)),
                 sigma_range=sigma_range)
@@ -581,7 +603,8 @@ def training_cache_name(n_samples, seed, sigma_range):
 
 
 def _training_meta(n_samples, seed, sigma_range, radius, current, times,
-                   src_location, rx_location, thicknesses, frac_realistic=0.0):
+                   src_location, rx_location, thicknesses, frac_realistic=0.0,
+                   frac_anomaly=0.0):
     """Header (meta) eines Trainings-Cache: alle Eingabeparameter, damit beim
     automatischen Laden geprueft werden kann, ob die Datei zum aktuellen Lauf
     passt (Mismatch -> neu generieren statt falsch laden)."""
@@ -591,7 +614,8 @@ def _training_meta(n_samples, seed, sigma_range, radius, current, times,
         "n_samples": int(n_samples), "seed": int(seed),
         "sigma_range": [float(sigma_range[0]), float(sigma_range[1])],
         "frac_realistic": float(frac_realistic),
-        "model_gen": 2,               # Generator-Version (v2: realistischer Trend unbasiert 50/50)
+        "frac_anomaly": float(frac_anomaly),
+        "model_gen": 3,               # v3: zusaetzliche Klasse starke Anomalien (frac_anomaly)
         "radius": _rng(radius), "current": _rng(current),
         "n_times": int(len(times)),
         "src_location": np.asarray(src_location).tolist(),
@@ -603,7 +627,7 @@ def _training_meta(n_samples, seed, sigma_range, radius, current, times,
 
 def _meta_matches(old, new, keys=("n_samples", "seed", "sigma_range", "radius",
                                  "current", "n_times", "frac_realistic",
-                                 "model_gen")):
+                                 "frac_anomaly", "model_gen")):
     """True, wenn der Cache-Header `old` zu den aktuellen Parametern `new` passt."""
     for k in keys:
         if k not in old:
@@ -623,12 +647,13 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
                                radius=20.0, current=5.0,
                                n_workers=None, seed=42,
                                output_file="tdem_1d_training_data.npz",
-                               cache_json=None, frac_realistic=0.0):
+                               cache_json=None, frac_realistic=0.0, frac_anomaly=0.0):
     """Generiert einen 1D-Trainingsdatensatz auf festem Raster (multi-core).
 
-    Trainingsmodelle: Anteil frac_realistic als 'realistische' Modelle
-    (glatter Trend + wenige Anomalien, make_realistic_model), Rest rein
-    zufaellig log-uniform je Schicht aus sigma_range.
+    Trainingsmodelle: frac_realistic als 'realistische' Modelle (glatter
+    Trend 50/50 + wenige Anomalien, make_realistic_model), frac_anomaly als
+    Modelle mit starken Anomalien (make_anomaly_model), Rest rein zufaellig
+    log-uniform je Schicht aus sigma_range (generate_random_1d_model).
 
     Parameter:
         n_samples: Anzahl der Proben
@@ -661,7 +686,7 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
     # Mismatch wird neu generiert statt falsch zu laden.
     meta_now = _training_meta(n_samples, seed, sigma_range, radius, current,
                               times, src_location, rx_location, thicknesses,
-                              frac_realistic=frac_realistic)
+                              frac_realistic=frac_realistic, frac_anomaly=frac_anomaly)
     if cache_json is not None and os.path.exists(cache_json):
         with open(cache_json, "r", encoding="utf-8") as f:
             d = json.load(f)
@@ -700,13 +725,14 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
 
     worker_args = (thicknesses, times, src_location, rx_location,
                    sigma_range, radius, current, n_layer, block_size,
-                   frac_realistic)
+                   frac_realistic, frac_anomaly)
 
     seeds = np.random.SeedSequence(seed).spawn(actual_blocks)
     block_args = [(i, int(s.generate_state(1)[0])) for i, s in enumerate(seeds)]
 
-    print(f"Datengenerierung: {n_samples} Proben ({1-frac_realistic:.0%} Zufall / "
-          f"{frac_realistic:.0%} realistisch, {sigma_range[0]}-{sigma_range[1]} S/m, "
+    print(f"Datengenerierung: {n_samples} Proben "
+          f"({1-frac_realistic-frac_anomaly:.0%} Zufall / {frac_realistic:.0%} realistisch / "
+          f"{frac_anomaly:.0%} starke Anomalie, {sigma_range[0]}-{sigma_range[1]} S/m, "
           f"seed={seed}) auf "
           f"{n_workers} Worker-Prozessen ({actual_blocks} Bloecke)")
 
@@ -2043,6 +2069,7 @@ def run_pipeline(device="cuda"):
         cache_json=training_cache_name(cfg["n_samples"], cfg.get("seed", 42),
                                        cfg["sigma_range"]),
         frac_realistic=cfg.get("frac_realistic_train", 0.0),
+        frac_anomaly=cfg.get("frac_anomaly_train", 0.0),
     )
     print(f"Phase 1 abgeschlossen ({time.time() - t0:.1f}s)")
 
