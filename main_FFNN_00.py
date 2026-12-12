@@ -582,6 +582,53 @@ def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
     print(f"Plots gespeichert: {out_prefix}_models.* / _fit.*")
 
 
+def run_forward_only(cfg, run_dir, device, thicknesses, times,
+                     src_location, rx_location, radius_test, current_test):
+    """ Nur der Forward: torch-FF bauen, gegen SimPEG validieren (mit Plot)
+    und Speed vergleichen (SimPEG CPU vs torch-FF GPU-Batch). """
+    print("\n--- FORWARD-ONLY: exakter torch-FF (GPU) + Validierung + Speed ---")
+    sim = build_simpeg_sim(thicknesses, times, src_location, rx_location,
+                           radius_test, current_test)
+    C = extract_forward_constants(sim, device)
+    print(f"  Konstanten: n_freq={C['freqs'].shape[0]}, "
+          f"n_lambdas={C['lambs'].shape[0]}, n_times={C['As'].shape[0]}, "
+          f"n_layer={C['thicknesses'].shape[0] + 1}")
+    fwd_err = validate_forward(C, thicknesses, times, src_location,
+                               rx_location, radius_test, current_test,
+                               n_check=cfg["n_check_forward"], device=device,
+                               out_prefix=os.path.join(
+                                   run_dir, "ffnn_forward_validation"))
+    # Speed: SimPEG (CPU, einzeln) vs torch-FF (GPU, Batch 32)
+    np.random.seed(7)
+    n_layer = len(thicknesses) + 1
+    mods = 10 ** np.random.uniform(-4, 1, (32, n_layer))
+    t0 = time.time()
+    for i in range(8):
+        sim.dpred(mods[i])
+    t_sp = (time.time() - t0) / 8
+    m_ln = torch.log(torch.as_tensor(mods, dtype=torch.float64, device=device))
+    with torch.no_grad():
+        ff_forward_torch(m_ln, C)  # warmup
+        if device == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.time()
+        ff_forward_torch(m_ln, C)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        t_ff = time.time() - t0
+    print(f"  Speed: SimPEG {t_sp*1e3:.1f} ms/Modell (CPU) vs torch-FF "
+          f"{t_ff*1e3:.2f} ms fuer Batch 32 (GPU)")
+    summary = {"forward_only": True, "forward_max_rel_err": fwd_err,
+               "simpeg_fwd_ms_per_model": t_sp * 1e3,
+               "torch_ff_ms_batch32": t_ff * 1e3,
+               "radius_m": radius_test, "current_A": current_test}
+    with open(os.path.join(run_dir, "ffnn_forward_only.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, default=str)
+    print(f"  gespeichert: {os.path.join(run_dir, 'ffnn_forward_only.json')}")
+    return summary
+
+
 def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Geraet: {device}")
@@ -607,6 +654,12 @@ def main():
         z_multiplier=cfg["z_multiplier"], first_layer=cfg["first_layer"],
         z_max=cfg["z_max"])
     radius_test, current_test = cfg["radius_test"], cfg["current_test"]
+
+    # Nur-Forward-Modus: --forward-only ueberspringt Datensatz/NN/Benchmark
+    if "--forward-only" in sys.argv:
+        run_forward_only(cfg, run_dir, device, thicknesses, times,
+                         src_location, rx_location, radius_test, current_test)
+        return
 
     # --- Phase 1: Trainingsdaten (Cache -> kein SimPEG-Neulauf, wenn vorhanden)
     print(f"\n--- Phase 1: Datensatz ({cfg['n_samples']} Proben, Cache) ---")
