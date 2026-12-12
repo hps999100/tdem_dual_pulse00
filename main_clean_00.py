@@ -25,6 +25,14 @@
 #    - optional Noise-Augmentation im Training (train_noise + n_stacks_train,
 #      on-the-fly geseeded auf die SimPEG-Kurven) -> NN lernt verrauschte
 #      Feldkurven; Benchmark clean vs. verrauscht zeigt den Effekt
+# 5. Stacking/Rauschen im NN beruecksichtigen (derzeit nur ueber das
+#    Rauschmodell in Benchmark + SimPEG-Misfit, NICHT im Netz):
+#    - noise_dt je Kanal (oder SNR) als zusaetzliche Input-Features
+#      (damit das Netz lernt, welche Zeiten/Channels vertrauenswuerdig
+#      sind - Totzeit unten, Rauschdecke oben)
+#    - optional Noise-Augmentation im Training mit variablem n_stacks
+#      (on-the-fly, geseeded), damit das NN verschiedene Stacking-Level
+#      verkraftet
 # =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
