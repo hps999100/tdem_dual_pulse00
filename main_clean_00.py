@@ -135,7 +135,7 @@ DEV_CONFIG = {
     "current_test": 5.0,                     # Tests (Skalar, im Bereich)
 
     # Phase 2: Inversions-NN trainieren (Kurve -> Untergrund)
-    "inv_hidden_dims": [512, 512, 256],      # MLP-Architektur (Inversions-NN),
+    "inv_hidden_dims": [128, 128, 128, 128],      # DEV: schmal-tief gewinnt bei wenig Daten,
                                              # Sweep siehe sweep_hidden_dims.py
     "epochs": 250,                           # Trainingsepochen
     "batch_size": 256,                        # Batch-Groesse (DEV klein)
@@ -192,7 +192,7 @@ FULL_CONFIG = {
     "current_test": 5.0,                     # Tests (Skalar, im Bereich)
 
     # Phase 2: Inversions-NN trainieren
-    "inv_hidden_dims": [512, 512, 256],      # Sweep siehe sweep_hidden_dims.py
+    "inv_hidden_dims": [512, 512, 512],      # FULL: 100k-Sweep -> 1024^3 bester Test-RMSE, 512^3 guter Kompromiss
     "epochs": 300,
     "batch_size": 2048,                       # grosszuegig auf der 4070 moeglich
     "lr": 2e-3,                             # Lernrate (linear mit Batch skaliert)
