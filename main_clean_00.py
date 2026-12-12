@@ -67,6 +67,19 @@
 # - Shi et al. 2024, GJI 239(1):173 (ggae253): CNN-BiLSTM-Inversion schlaegt
 #   Occam bei Schichtdicke/-widerstand
 # - JGE 23(4) 2025 (gxag038): Multi-Scale-CNN + Transformer fuer 1D-TEM
+# --- TDEM-Geschichte & Detektionsgrenzen (Klassiker) ---
+# - Wait 1951/1982: erste transient-EM-Arbeiten (Base-Metal); kommerziell
+#   durch Geonics (McNeill). Kaufman & Keller 1983, 'Frequency- and
+#   Time-domain Electromagnetic Sounding': Sowjet-TDEM (ZSBZ) der 1960er,
+#   Nahfeld-Sondierung; 1D-Forward/Inversion ab 1950-60er fertig.
+# - Verma & Malik 1979, Geophysics 44:1862: koinzidente Schleife erkennt
+#   leitfaehige Duennschicht bis ~1/14 der Deckschicht-Dicke (SNR-limitiert)
+# - Spies 1998 / ASEG 2010 (geotech.ca): Rauschpegel halbieren ==
+#   Dipolmoment verdoppeln; Detectability = f(Rauschen, Ziel-Tiefe/-Dicke)
+# - Klassik seit den 60ern (EPA/USGS TDEM-Beschreibung): fruehe Gates
+#   eng (Totzeit), spaete Gates breit (SNR), tausende Pulse stacken,
+#   spaetes t^-5/2-Signal verschwindet im Systemrauschen -> max. Erkundungstiefe
+#   = Rauschdecke des jeweiligen Systems (bei uns: k*noise_dt + t_excl)
 # =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
