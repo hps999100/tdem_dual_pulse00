@@ -1087,7 +1087,13 @@ def plot_results(true_model, true_thicknesses, inverted_model,
     ax.plot(s_inv, z_inv, label="Inversion (NN)",
             color="tab:red", linewidth=2, linestyle="--")
     if inverted_p16 is not None and inverted_p84 is not None:
-        ax.fill_betweenx(z_inv, inverted_p16, inverted_p84,
+        # p16/p84 sind pro Schicht (n_layer) -> als Tiefenprofil aufblaehen
+        # wie z_inv (2*n_layer), sonst Shape-Mismatch in fill_betweenx
+        z_p, s_p16 = _model_to_depth_profile(np.array(inverted_p16),
+                                             inverted_thicknesses)
+        _, s_p84 = _model_to_depth_profile(np.array(inverted_p84),
+                                          inverted_thicknesses)
+        ax.fill_betweenx(z_p, s_p16, s_p84,
                          color="tab:red", alpha=0.2, label="NN p16-p84")
     ax.set_xscale("log")
     ax.set_xlabel(r"Leitfaehigkeit $\sigma$ (S/m)")
