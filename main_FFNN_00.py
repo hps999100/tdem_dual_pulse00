@@ -620,7 +620,7 @@ def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
     fig.tight_layout()
     fig.savefig(out_prefix + "_models.png", dpi=150)
     fig.savefig(out_prefix + "_models.pdf")
-    plt.close(fig)
+    # fig NICHT schliessen: Spyder (inline) zeigt offene Figuren nach dem Lauf an
     # zusaetzlich EIN Diagramm pro Modell
     for i, e in enumerate(benchmark):
         fig1, ax1 = plt.subplots(figsize=(5, 6))
@@ -632,7 +632,6 @@ def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
         ax1.set_ylabel("Tiefe (m)")
         fig1.tight_layout()
         fig1.savefig(f"{out_prefix}_model{i:02d}.png", dpi=150)
-        plt.close(fig1)
     print(f"Modell-Diagramme: {out_prefix}_models.png + "
           f"{out_prefix}_model00..{n-1:02d}.png ({n} Stueck)")
 
@@ -815,3 +814,10 @@ if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
     main()
+    # Figuren anzeigen, aber nur im interaktiven Betrieb (Spyder/inline);
+    # beim normalen Skriptlauf (python main_FFNN_00.py) nicht blockieren
+    import matplotlib
+    _be = matplotlib.get_backend().lower()
+    if "inline" in _be or "ipykernel" in _be or sys.flags.interactive:
+        import matplotlib.pyplot as plt
+        plt.show()
