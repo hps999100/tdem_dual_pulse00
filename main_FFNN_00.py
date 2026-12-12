@@ -366,8 +366,8 @@ def invert_ffnn(C, data, times, radius, current, device,
         init[0] = m0
         n_jit = max(1, n_starts // 2)
         init[1:n_jit] = np.clip(m0[None, :] + rng.normal(0.0, 0.3, (n_jit - 1, n_layer)), lo, hi)
-    mv = torch.as_tensor(init, dtype=torch.float64, device=device,
-                         requires_grad=True)
+    mv = torch.tensor(init, dtype=torch.float64, device=device,
+                      requires_grad=True)
 
     opt = torch.optim.Adam([mv], lr=lr)
     hist, loss_starts = [], None
