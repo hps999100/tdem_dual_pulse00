@@ -167,8 +167,8 @@ MU_0 = 4.0e-7 * np.pi              # magnetische Feldkonstante
 DEV_CONFIG = {
     # Phase 0: Schichtraster (fix)
     "z_multiplier": 1.25,                    # Dicken-Wachstumsfaktor
-    "first_layer": 1.0,                      # Dicke 1. Schicht (m)
-    "z_max": 680.0,                          # max. Tiefe (m) -> 23 Schichten
+    "first_layer": 0.39339315769072863,  # Dicke 1. Schicht (m)
+    "z_max": 265.0,                          # max. Tiefe (m) -> 23 Schichten, 265 m
     "n_layer": 24,                           # 23 Rasterschichten + Halbraum
 
     # Phase 1: Datengenerierung
@@ -240,8 +240,8 @@ DEV_CONFIG = {
 FULL_CONFIG = {
     # Phase 0: Schichtraster (fix)
     "z_multiplier": 1.25,
-    "first_layer": 1.0,
-    "z_max": 680.0,
+    "first_layer": 0.39339315769072863,
+    "z_max": 265.0,
     "n_layer": 24,
 
     # Phase 1: Datengenerierung
@@ -303,16 +303,17 @@ CONFIG = DEV_CONFIG if DEV_MODE else FULL_CONFIG
 # Ausfuehrbar auf: RTX 4070 Mobile (lokal)
 # =============================================================================
 
-def make_fixed_layer_mesh(z_multiplier=1.25, first_layer=1.0, z_max=680.0):
+def make_fixed_layer_mesh(z_multiplier=1.25, first_layer=0.39339315769072863, z_max=265.0):
     """Erzeugt ein festes Schichtraster fuer die Inversion (Standard bei TDEM).
 
     Schichtdicken wachsen geometrisch: 1. Schicht first_layer dick,
     jede weitere z_multiplier mal so dick wie die vorige.
     Die letzte Schicht ist endlich; darunter folgt der Halbraum (n_layer Parameter).
 
-    Bei z_multiplier=1.25, first_layer=1.0, z_max=680:
+    Bei z_multiplier=1.25, first_layer=0.3934, z_max=265:
         -> 23 endliche Schichten + Halbraum = 24 Leitfaehigkeiten
-        (Rastertiefe 673.6 m; Zelle bei ~60 m nur ca. 14.6 m dick)
+        (Rastertiefe exakt 265 m; Zelle bei ~60 m ca. 14 m dick,
+         1. Schicht 0.39 m -> feine Aufloesung oben)
 
     Rueckgabe:
         thicknesses: Array der 12 endlichen Schichtdicken
