@@ -39,17 +39,40 @@ else:
 import main_clean_00 as m
 
 print(f"main_clean_00 geladen von: {m.__file__}")
-for _fn in ("run_1d_tdem_forward", "generate_training_data_1d",
-            "train_inversion_mlp", "invert_direct", "compute_noise_dt",
-            "turnoff_exclusion_time", "training_cache_name",
-            "make_fixed_layer_mesh", "_build_inv_features",
-            "simpeg_inv_cached", "add_receiver_noise", "make_deep_floez_model",
-            "_model_to_depth_profile", "make_run_dir",
-            "generate_random_1d_model"):
+import inspect
+# Stale-Check: Funktionen UND die wirklich benutzten Keyword-Parameter pruefen
+# (alte Kopie aus einem anderen Ordner -> klare Fehlermeldung statt TypeError)
+_NEED = {
+    "run_1d_tdem_forward": (),
+    "generate_training_data_1d": (),
+    "train_inversion_mlp": ("train_noise", "n_stacks_train", "noise_floor_k"),
+    "invert_direct": ("n_stacks", "noise_floor_k"),
+    "compute_noise_dt": (),
+    "turnoff_exclusion_time": (),
+    "training_cache_name": (),
+    "make_fixed_layer_mesh": (),
+    "_build_inv_features": ("return_mask", "noise_floor_k"),
+    "simpeg_inv_cached": ("noise_floor_k",),
+    "add_receiver_noise": (),
+    "make_deep_floez_model": (),
+    "_model_to_depth_profile": (),
+    "make_run_dir": (),
+    "generate_random_1d_model": (),
+}
+for _fn, _kwargs in _NEED.items():
     if not hasattr(m, _fn):
         raise SystemExit(
             f"main_clean_00 ist veraltet ({m.__file__} hat kein '{_fn}'). "
-            f"Bitte git pull und aus dem Repo-Ordner starten.")
+            f"Bitte 'git pull' im Repo-Ordner und Skripte AUS DEM REPO-ORDNER "
+            f"starten (nicht aus Downloads/Cache-Kopien).")
+    if _kwargs:
+        _sig = inspect.signature(getattr(m, _fn)).parameters
+        _missing = [k for k in _kwargs if k not in _sig]
+        if _missing:
+            raise SystemExit(
+                f"main_clean_00 ist veraltet ({m.__file__}): '{_fn}' fehlt "
+                f"Parameter {_missing}. Bitte 'git pull' im Repo-Ordner und "
+                f"aus dem Repo-Ordner starten (Caches sind CWD-relativ!).")
 
 
 # =============================================================================
