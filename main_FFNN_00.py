@@ -43,27 +43,34 @@ if REPO_DIR:
 else:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# --- Stale-Guard: Skript MUSS aus dem git-Repo-Ordner gestartet werden ---
-# (sonst laufen alte Kopien aus Downloads/Caches unbemerkt; Caches sind CWD-relativ)
+# --- Stale-Guard: Skript MUSS aus dem Repo-Ordner gestartet werden ---
+# Repo holen: einmalig 'git clone https://github.com/hps999100/tdem_dual_pulse00.git'
+# (dann .git vorhanden, updates via 'git pull') ODER GitHub-ZIP downloaden und
+# entpacken + leere Datei TDEM_REPO_OK im Ordner anlegen. Sonst laufen alte
+# Kopien aus Downloads/Caches unbemerkt; Caches sind CWD-relativ.
 import hashlib as _hl
 _SCRIPT = os.path.abspath(__file__)
+_SDIR = os.path.dirname(_SCRIPT)
 print(f"Skript: {_SCRIPT}")
 print(f"SHA1:   {_hl.sha1(open(_SCRIPT, 'rb').read()).hexdigest()[:12]}")
 try:
     import subprocess as _sp
     _head = _sp.run(["git", "rev-parse", "--short", "HEAD"],
-                     capture_output=True, text=True,
-                     cwd=os.path.dirname(_SCRIPT)).stdout.strip()
+                    capture_output=True, text=True, cwd=_SDIR).stdout.strip()
     if _head:
         print(f"git HEAD: {_head}")
 except Exception:
     pass
-if not os.path.isdir(os.path.join(os.path.dirname(_SCRIPT), ".git")) \
+if not (os.path.isdir(os.path.join(_SDIR, ".git"))
+        or os.path.isfile(os.path.join(_SDIR, "TDEM_REPO_OK"))) \
         and os.environ.get("TDEM_ALLOW_NONREPO") != "1":
     raise SystemExit(
-        "STALE-GUARD: Skript liegt NICHT in einem git-Repo-Ordner:\n"
+        "STALE-GUARD: Skript liegt NICHT im Repo-Ordner (kein .git, kein "
+        "TDEM_REPO_OK):\n"
         f"  {_SCRIPT}\n"
-        "Bitte 'git pull' im Repo-Ordner und das Skript AUS DEM REPO-ORDNER "
+        "Repo einmalig holen: 'git clone https://github.com/hps999100/"
+        "tdem_dual_pulse00.git' (Updates: 'git pull') oder GitHub-ZIP "
+        "entpacken + leere Datei TDEM_REPO_OK anlegen. Dann AUS DIESEM ORDNER "
         "starten (Caches sind CWD-relativ!). Ausnahme: TDEM_ALLOW_NONREPO=1.")
 # --- Ende Stale-Guard ---
 import main_clean_00 as m
