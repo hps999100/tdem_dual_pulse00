@@ -58,7 +58,7 @@ SWEEP = {
     "seed": 42,
     "split": (0.6, 0.2, 0.2),
     "epochs": 250,
-    "batch_size": 128,
+    "batch_size": 1024,                    # grossere Batches = schnellere GPU-Auslastung
     "lr": 1e-3,
     "n_inv_holdout": 10,                   # Hold-out-Testproben fuers angewendete Inversion
     "eval_weights": {"holdout": 0.6, "halfspace": 0.2, "twolayer": 0.2},  # Gewichte des Eval-Scores

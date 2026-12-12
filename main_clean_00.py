@@ -138,7 +138,7 @@ DEV_CONFIG = {
     "inv_hidden_dims": [512, 512, 256],      # MLP-Architektur (Inversions-NN),
                                              # Sweep siehe sweep_hidden_dims.py
     "epochs": 250,                           # Trainingsepochen
-    "batch_size": 128,                        # Batch-Groesse
+    "batch_size": 256,                        # Batch-Groesse (DEV klein)
     "lr": 1e-3,                              # Lernrate
 
     # Phase 3: Inversion / Multi-Test
@@ -194,8 +194,8 @@ FULL_CONFIG = {
     # Phase 2: Inversions-NN trainieren
     "inv_hidden_dims": [512, 512, 256],      # Sweep siehe sweep_hidden_dims.py
     "epochs": 300,
-    "batch_size": 128,
-    "lr": 1e-3,
+    "batch_size": 2048,                       # grosszuegig auf der 4070 moeglich
+    "lr": 2e-3,                             # Lernrate (linear mit Batch skaliert)
 
     # Phase 3: Inversion / Multi-Test
     "n_stacks": 1024,                        # wie DEV-validiert (Feldfall)
