@@ -123,6 +123,7 @@ DEV_CONFIG = {
     # Tiefen-Fokus: Reg ausserhalb des Fensters staerker glaetten, Auswertung
     # (Faktor_focus) nur ueber Schichten im Fenster; Plot grau schattiert
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
+    "n_benchmark_realistic": 5,   # zusaetzliche "typische" Untergruende (glatter Trend)
     "n_check_forward": 5,     # Validierung torch-FF vs SimPEG
     # Benchmark
     "benchmark_noise": True,
@@ -150,6 +151,7 @@ FULL_CONFIG = {
     "reg_type": "l1",
     "warm_frac": 0.5, "warm_jitter": 0.3,
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
+    "n_benchmark_realistic": 5,
     "n_check_forward": 5,
     "benchmark_noise": True,
     "klassische_inversion": True, "max_iter_simpeg": 150,
@@ -518,6 +520,27 @@ def _med_factor_window(sol, ref, thicknesses, top, bottom):
         np.abs(np.log10(sol[in_win]) - np.log10(ref[in_win]))))
 
 
+def make_realistic_model(thicknesses, seed=None):
+    """ Realistischer Untergrund (wenige/keine harten Spruenge): glatter
+    log10-sigma-Trend ueber die Tiefe + kleine glatte Schwankungen (~0.3 dex)
+    + 0-2 duenne Anomalien (Floez-artig) im Bereich 30-120 m. """
+    rng = np.random.default_rng(seed)
+    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
+    zc = 0.5 * (zb[:-1] + zb[1:])
+    s_top = 10 ** rng.uniform(-3.0, -1.0)
+    s_bot = 10 ** rng.uniform(-2.0, 0.5)
+    log_s = np.log10(s_top) + (np.log10(s_bot) - np.log10(s_top)) * zc / zc[-1]
+    # glatte, korrelierte Schwankung (kein Schicht-zu-Schicht-Zufall)
+    smooth = np.cumsum(rng.normal(0.0, 0.15, len(zc)))
+    smooth -= np.linspace(smooth[0], smooth[-1], len(zc))
+    log_s = log_s + np.clip(smooth, -0.5, 0.5)
+    n_an = int(rng.integers(0, 3))          # 0-2 duenne Anomalien
+    for _ in range(n_an):
+        k = int(rng.integers(3, len(zc) - 1))   # ab ~8 m Tiefe
+        log_s[k] += rng.uniform(0.5, 1.5)       # +0.5..1.5 dex lokal
+    return np.clip(10 ** log_s, 1e-4, 10.0)
+
+
 def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   src_location, rx_location, radius_test, current_test,
                   device, run_dir):
@@ -551,6 +574,12 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
         seed_i = int(cfg["seed"]) + 100 + i
         test_models.append((f"Zufall seed={seed_i}",
                             m.make_background_model(thicknesses, seed=seed_i)))
+    # zusaetzlich n_benchmark_realistic "typische" Untergruende (glatter Trend,
+    # wenige Anomalien) - Realitaets-Check ohne zig Spruenge
+    for i in range(int(cfg.get("n_benchmark_realistic", 5))):
+        seed_i = int(cfg["seed"]) + 200 + i
+        test_models.append((f"Realistisch seed={seed_i}",
+                            make_realistic_model(thicknesses, seed=seed_i)))
 
     # Daten + one-pass NN pro Modell
     names, true_models, datas, field_datas, nn_models, t_nns = [], [], [], [], [], []
