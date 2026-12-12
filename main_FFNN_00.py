@@ -259,6 +259,31 @@ def validate_forward(C, thicknesses, times, src_location, rx_location,
         checks.append((mod, d_sp, d_ff))
     print(f"FF-Validierung: torch-FF vs SimPEG, max rel. Fehler = {worst:.3e} "
           f"({n_check} Modelle, R={radius} m, I={current} A)")
+    if worst >= 1e-6:
+        # Debug: Modell 0 Schritt fuer Schritt, um die Abweichung zu lokalisieren
+        mod, d_sp, d_ff = checks[0]
+        for k in ("freqs", "lambs", "inv_lambs", "C0s", "C1s", "j0", "j1",
+                  "W", "As", "thicknesses"):
+            t = C[k]
+            print(f"  DEBUG C[{k!r}]: shape={tuple(t.shape)} "
+                  f"absmax={float(t.abs().max()):.3e}")
+        m_ln = torch.log(torch.as_tensor(mod, dtype=torch.float64,
+                                         device=device)).unsqueeze(0)
+        with torch.no_grad():
+            rTE = rTE_forward_torch(m_ln, C)
+            rTEf = rTE[:, :, None, C["inv_lambs"]]
+            v = (C["C0s"] * rTEf) @ C["j0"] + (C["C1s"] * rTEf) @ C["j1"]
+            v = v @ C["W"].T
+            d_dbg = torch.einsum("tj,bf->bt", C["As"], v[..., 0].real)
+        print(f"  DEBUG rTE absmax={float(rTE.abs().max()):.3e} "
+              f"rTEf absmax={float(rTEf.abs().max()):.3e} "
+              f"v absmax={float(v.abs().max()):.3e}")
+        print("  DEBUG d_ff[:6]:", np.asarray(d_ff)[:6])
+        print("  DEBUG d_sp[:6]:", np.asarray(d_sp)[:6])
+        print("  DEBUG d_dbg[:6]:", d_dbg.cpu().numpy()[0, :6])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            print("  DEBUG ratio[:6]:",
+                  (np.asarray(d_ff)[:6] / np.asarray(d_sp)[:6]))
     assert worst < 1e-6, (f"torch-FF weicht von SimPEG ab (rel={worst:.3e}) - "
                            f"Port/Filters stimmen nicht ueberein!")
     if out_prefix:
