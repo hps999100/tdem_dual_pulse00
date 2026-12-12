@@ -396,11 +396,16 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
 
     # Tiefen-Fokus: Reg-Gewichte pro Schicht/Schichtgrenze - 1.0 im Fenster
     # [focus_top_m, focus_bottom_m], focus_w_out ausserhalb (dort staerker glaetten)
-    zb = np.concatenate(([0.0], np.cumsum(C["thicknesses"].cpu().numpy())))
+    th = C["thicknesses"].cpu().numpy()
+    zb = np.concatenate(([0.0], np.cumsum(th)))        # n_layer+1 Grenzen
     ftop, fbot, w_out = (float(focus_top_m), float(focus_bottom_m),
                         float(focus_w_out))
-    w_layer = np.where((zb[1:] > ftop) & (zb[:-1] < fbot), 1.0, w_out)
-    bnd = zb[1:n_layer]
+    zc = 0.5 * (zb[:-1] + zb[1:])                        # n_layer-1 Schichtmitten
+    zc = np.append(zc, zb[-1] + th[-1])                  # + Halbraum -> n_layer
+    assert len(zc) == n_layer, (len(zc), n_layer)        # sonst crasht loss_r
+    w_layer = np.where((zc > ftop) & (zc < fbot), 1.0, w_out)   # (n_layer,)
+    bnd = zb[1:n_layer]                                 # n_layer-1 Schichtgrenzen
+    assert len(bnd) == n_layer - 1
     w_bnd = np.where((bnd >= ftop) & (bnd <= fbot), 1.0, w_out)
     w_layer_t = torch.as_tensor(w_layer, dtype=torch.float64, device=device)
     w_bnd_t = torch.as_tensor(w_bnd, dtype=torch.float64, device=device)
@@ -511,9 +516,13 @@ def _med_factor(sol, ref):
 
 def _med_factor_window(sol, ref, thicknesses, top, bottom):
     """ Median-Faktor nur ueber Schichten, die das Fenster [top, bottom] m
-    ueberlappen (Fokus-Auswertung, z. B. 25-200 m). """
+    ueberlappen (Fokus-Auswertung, z. B. 25-200 m). Halbraum zaehlt dazu,
+    wenn seine Oberkante < bottom liegt. Maske hat n_layer Eintraege. """
     zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
-    in_win = (zb[1:] > top) & (zb[:-1] < bottom)
+    n_layer = len(thicknesses) + 1
+    lo = zb[:n_layer]                    # Schichtunterkanten (n_layer,)
+    hi = np.append(zb[1:], np.inf)       # Oberkanten (n_layer, Halbraum -> inf)
+    in_win = (hi > top) & (lo < bottom)  # Schicht ueberlappt das Fenster
     if not in_win.any():
         return float("nan")
     return float(10 ** np.median(
