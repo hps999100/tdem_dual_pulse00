@@ -63,6 +63,10 @@ SWEEP = {
     "n_inv_holdout": 10,                   # Hold-out-Testproben fuers angewendete Inversion
     "eval_weights": {"holdout": 0.6, "halfspace": 0.2, "twolayer": 0.2},  # Gewichte des Eval-Scores
     "tolerance": 0.05,                     # 5 % ueber bestem Test-RMSE
+    # Rauschen wie in DEV/FULL_CONFIG (damit der Sweep die Produktions-Einstellung abbildet):
+    "train_noise": True,                   # Noise-Augmentation im Training
+    "n_stacks_train": (256.0, 4096.0),    # n_stacks je Trainingsprobe (log-uniform)
+    "noise_floor_k": 3.0,                  # Floor-Cut k*noise_dt (Training + Inferenz)
     # Kandidaten: breit-flach vs. tief-schmal (siehe Diskussion)
     "hidden_dims_list": [
         [256, 256],
@@ -177,6 +181,9 @@ def main():
             lr=SWEEP["lr"], device=device, hidden_dims=hd,
             radii=radii, currents=currents,
             seed=SWEEP["seed"], split=SWEEP["split"],
+            train_noise=SWEEP["train_noise"],
+            n_stacks_train=SWEEP["n_stacks_train"],
+            noise_floor_k=SWEEP["noise_floor_k"],
             checkpoint_file=os.path.join(SWEEP["out_dir"],
                                          f"ckpt_{tag}.pth"),
         )
@@ -189,7 +196,8 @@ def main():
             r = m.invert_direct(
                 model, norm_stats, std_data[name], times,
                 radius=radius_test, current=current_test,
-                device=device, dead_time=t_excl_test)
+                device=device, dead_time=t_excl_test,
+                noise_floor_k=SWEEP["noise_floor_k"])
             std_fac[name] = float(10 ** np.median(
                 np.abs(np.log10(r) - np.log10(mod))))
 
@@ -202,7 +210,8 @@ def main():
             te = m.turnoff_exclusion_time(rj, cj)["t_excl"]
             res_j = m.invert_direct(
                 model, norm_stats, responses[j], times,
-                radius=rj, current=cj, device=device, dead_time=te)
+                radius=rj, current=cj, device=device, dead_time=te,
+                noise_floor_k=SWEEP["noise_floor_k"])
             inv_factors.append(float(10 ** np.median(
                 np.abs(np.log10(res_j) - np.log10(models[j])))))
         t_inv_ho = (time.time() - t0) / len(idx_inv)
