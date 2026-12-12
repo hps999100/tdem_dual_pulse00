@@ -161,6 +161,7 @@ DEV_CONFIG = {
     # Phase 2: Inversions-NN trainieren (Kurve -> Untergrund)
     "inv_hidden_dims": [128, 128, 128, 128],      # DEV: schmal-tief gewinnt bei wenig Daten,
                                              # Sweep siehe sweep_hidden_dims.py
+    "n_ensemble": 5,                        # K Netze (versch. Seeds, gleicher Split)
     "epochs": 250,                           # Trainingsepochen
     "batch_size": 256,                        # Batch-Groesse (DEV klein)
     "lr": 1e-3,                              # Lernrate
@@ -218,6 +219,7 @@ FULL_CONFIG = {
 
     # Phase 2: Inversions-NN trainieren
     "inv_hidden_dims": [128, 128, 128, 128, 128, 128, 128, 128],      # FULL: 100k-Sweep -> tief-schmal (128x8) bester Eval-Score 2.90; reines Test-RMSE gewinnt 512x4 (0.735), angewendete Inversion aber 128x8
+    "n_ensemble": 5,                        # K Netze (versch. Seeds, gleicher Split)
     "epochs": 300,
     "batch_size": 2048,                       # grosszuegig auf der 4070 moeglich
     "lr": 2e-3,                             # Lernrate (linear mit Batch skaliert)
@@ -937,6 +939,24 @@ def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
     return np.clip(10 ** sigma_log, sigma_bounds[0], sigma_bounds[1])
 
 
+def invert_direct_ensemble(inv_models, inv_norm, data, times, radius=None,
+                           current=None, device="cuda", dead_time=0.0,
+                           sigma_bounds=(1e-4, 10.0)):
+    """Ensemble-Inversion: K Netze (Liste), je ein Durchlauf (ms-schnell).
+
+    Rueckgabe: (median, p16, p84) in S/m - pro Schicht Quantile in log10-sigma.
+    Median = Schaetzung, p16/p84 = Konfidenzband (TODO 4).
+    """
+    S = np.stack([invert_direct(mm, inv_norm, data, times, radius=radius,
+                                current=current, device=device,
+                                dead_time=dead_time, sigma_bounds=sigma_bounds)
+                  for mm in inv_models])
+    logS = np.log10(S)
+    return (10 ** np.median(logS, axis=0),
+            10 ** np.percentile(logS, 16, axis=0),
+            10 ** np.percentile(logS, 84, axis=0))
+
+
 # =============================================================================
 # PHASE 3: Benchmark, Auswertung und Plots
 # =============================================================================
@@ -1009,7 +1029,8 @@ def plot_results(true_model, true_thicknesses, inverted_model,
                  inverted_thicknesses,
                  observed_data, times, predicted_data=None,
                  train_losses=None, rmse=None,
-                 output_prefix="tdem", meta=None):
+                 output_prefix="tdem", meta=None,
+                 inverted_p16=None, inverted_p84=None):
     """Erstellt Vergleichsgrafiken fuer Berichte.
 
     Erzeugt drei Abbildungen in einer Figur:
@@ -1065,6 +1086,9 @@ def plot_results(true_model, true_thicknesses, inverted_model,
             color="black", linewidth=2)
     ax.plot(s_inv, z_inv, label="Inversion (NN)",
             color="tab:red", linewidth=2, linestyle="--")
+    if inverted_p16 is not None and inverted_p84 is not None:
+        ax.fill_betweenx(z_inv, inverted_p16, inverted_p84,
+                         color="tab:red", alpha=0.2, label="NN p16-p84")
     ax.set_xscale("log")
     ax.set_xlabel(r"Leitfaehigkeit $\sigma$ (S/m)")
     ax.set_ylabel("Tiefe (m)")
@@ -1462,6 +1486,7 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
     rx_location = np.array([0.0, 0.0, 0.5])
     n_layer = len(thicknesses) + 1
     noise_dt = compute_noise_dt(times, n_stacks=n_stacks) if noise else None
+    inv_list = inv_model if isinstance(inv_model, (list, tuple)) else [inv_model]
 
     geoms = [(float(radius), float(current))] * n_reference_models
     for j, g in enumerate(special_geoms or []):
@@ -1502,9 +1527,9 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
             thicknesses, times, observed_data, r_k, c_k, skey,
             noise_dt=noise_dt, noise=noise, max_iter=max_iter_simpeg,
             dead_time=te_k)
-        # 2) Inversions-NN (ein Durchlauf)
-        nn_model = invert_direct(
-            inv_model, inv_norm_stats, observed_data, times,
+        # 2) Inversions-NN (Ensemble: Median + p16/p84, K Durchlaeufe a ~ms)
+        nn_model, nn_p16, nn_p84 = invert_direct_ensemble(
+            inv_list, inv_norm_stats, observed_data, times,
             radius=r_k, current=c_k, device=device,
             dead_time=te_k)
         t_el = time.time() - t0
@@ -1518,6 +1543,8 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
                  "radius_m": r_k, "current_A": c_k, "t_excl_s": te_k,
                  "true_model": true_model.tolist(),
                  "nn_model": nn_model.tolist(),
+                 "nn_p16": nn_p16.tolist(),
+                 "nn_p84": nn_p84.tolist(),
                  "nn_median_factor": _med_factor(nn_model),
                  "nn_peak_layer": int(np.argmax(nn_model)),
                  "true_peak_layer": int(np.argmax(true_model)),
@@ -1650,6 +1677,13 @@ def plot_comparisons(benchmark, thicknesses, output_prefix="tdem"):
         ax.plot(s, z, "k-", lw=2, label="wahr")
         z, s = _model_to_depth_profile(np.array(e["nn_model"]), thicknesses)
         ax.plot(s, z, "r--", label="NN-Inv (clean)")
+        if e.get("nn_p16") is not None:
+            z, s_lo = _model_to_depth_profile(np.array(e["nn_p16"]),
+                                              thicknesses)
+            _, s_hi = _model_to_depth_profile(np.array(e["nn_p84"]),
+                                             thicknesses)
+            ax.fill_betweenx(z, s_lo, s_hi, color="tab:red", alpha=0.2,
+                             label="NN p16-p84")
         if e.get("nn_model_noisy") is not None:
             z, s = _model_to_depth_profile(np.array(e["nn_model_noisy"]),
                                            thicknesses)
@@ -1812,29 +1846,48 @@ def run_pipeline(device="cuda"):
     # --- Phase 2: Inversions-NN trainieren ---
     # (models/responses/radii/currents kommen direkt aus Phase 1 - auch wenn
     #  sie aus dem JSON-Cache geladen wurden, liegt hier keine .npz vor)
-    print(f"\n--- Phase 2: Inversions-NN-Training ({cfg['epochs']} Epochen) ---")
+    n_ens = int(cfg.get("n_ensemble", 1))
+    print(f"\n--- Phase 2: Inversions-NN-Training ({cfg['epochs']} Epochen, "
+          f"Ensemble K={n_ens}) ---")
     n_model_params = models.shape[1]
     n_time_channels = len(times)
 
-    inv_model, losses, inv_norm_stats, metrics = train_inversion_mlp(
-        responses=responses,
-        models=models,
-        times=times,
-        n_model_params=n_model_params,
-        n_time_channels=n_time_channels,
-        epochs=cfg["epochs"],
-        batch_size=cfg["batch_size"],
-        lr=cfg["lr"],
-        device=device,
-        hidden_dims=cfg["inv_hidden_dims"],
-        radii=radii, currents=currents,   # konditioniert, falls vorhanden
-        seed=cfg.get("seed", 42),
-        split=tuple(cfg.get("split", (0.6, 0.2, 0.2))),
-        checkpoint_file=os.path.join(run_dir,
-                                     "tdem_inversion_checkpoint.pth"),
-    )
+    inv_models = []
+    metrics_list = []
+    losses = None
+    for k in range(n_ens):
+        # neues Init je Mitglied (reproduzierbar), GLEICHER Split (seed-Param)
+        torch.manual_seed(int(cfg.get("seed", 42)) + 1000 * k)
+        inv_k, losses_k, inv_norm_stats, metrics_k = train_inversion_mlp(
+            responses=responses,
+            models=models,
+            times=times,
+            n_model_params=n_model_params,
+            n_time_channels=n_time_channels,
+            epochs=cfg["epochs"],
+            batch_size=cfg["batch_size"],
+            lr=cfg["lr"],
+            device=device,
+            hidden_dims=cfg["inv_hidden_dims"],
+            radii=radii, currents=currents,   # konditioniert, falls vorhanden
+            seed=cfg.get("seed", 42),
+            split=tuple(cfg.get("split", (0.6, 0.2, 0.2))),
+            checkpoint_file=os.path.join(
+                run_dir, f"tdem_inversion_checkpoint_ens{k}.pth"),
+        )
+        inv_models.append(inv_k)
+        metrics_list.append(metrics_k)
+        if k == 0:
+            losses = losses_k
+        torch.save(inv_k.state_dict(),
+                   os.path.join(run_dir, f"inversion_mlp_final_ens{k}.pth"))
+        print(f"  Ensemble {k+1}/{n_ens}: test-RMSE log10(sigma)="
+              f"{metrics_k['test_rmse_log10_sigma']:.4f}")
+    inv_model = inv_models[0]   # Kompatibilitaet (einzeln, z. B. Speed-Benchmark)
+    metrics = metrics_list[0]
     print(f"Phase 2 abgeschlossen ({time.time() - t0:.1f}s)")
-    print(f"  Finaler Loss: {losses[-1]:.6e}")
+    print(f"  Ensemble-Mittel test-RMSE log10(sigma): "
+          f"{float(np.mean([m['test_rmse_log10_sigma'] for m in metrics_list])):.4f}")
 
     # Finales Modell separat speichern (nur Gewichte, fuer Inferenz/Feld)
     torch.save(inv_model.state_dict(),
@@ -1899,11 +1952,13 @@ def run_pipeline(device="cuda"):
             radius=radius_test, current=current_test,
         )
         simpeg_data = field_data.copy()  # unverrauscht fuer Plots
-        # NN-Inversion auf dem sauberen SimPEG-Forward (reiner Modellfehler)
-        nn_model = invert_direct(
-            inv_model, inv_norm_stats, field_data, times,
+        # NN-Inversion (Ensemble: Median + p16/p84) auf dem sauberen
+        # SimPEG-Forward (reiner Modellfehler)
+        nn_model, nn_p16, nn_p84 = invert_direct_ensemble(
+            inv_models, inv_norm_stats, field_data, times,
             radius=radius_test, current=current_test,
             device=device, dead_time=t_off["t_excl"],
+            sigma_bounds=tuple(cfg["sigma_range"]),
         )
         # zusaetzlich verrauschte Variante (Feldrealitaet, geseeded)
         nn_model_noisy = None
@@ -1912,10 +1967,11 @@ def run_pipeline(device="cuda"):
             field_data_noisy = add_receiver_noise(
                 field_data.copy(), times, n_stacks=n_stacks_b,
                 seed=cfg.get("seed", 42))
-            nn_model_noisy = invert_direct(
-                inv_model, inv_norm_stats, field_data_noisy, times,
+            nn_model_noisy, _, _ = invert_direct_ensemble(
+                inv_models, inv_norm_stats, field_data_noisy, times,
                 radius=radius_test, current=current_test,
                 device=device, dead_time=t_off["t_excl"],
+                sigma_bounds=tuple(cfg["sigma_range"]),
             )
         # SimPEG-Referenz auf der Feld-Kurve (ggf. verrauscht)
         simpeg_model = None
@@ -1936,6 +1992,8 @@ def run_pipeline(device="cuda"):
             "true_model": true_model.tolist(),
             "simpeg_data": simpeg_data.tolist(),
             "nn_model": nn_model.tolist(),
+            "nn_p16": nn_p16.tolist(),
+            "nn_p84": nn_p84.tolist(),
             "nn_median_factor": _med_factor(nn_model, true_model),
             "nn_peak_layer": int(np.argmax(nn_model)),
             "true_peak_layer": int(np.argmax(true_model)),
@@ -1992,6 +2050,9 @@ def run_pipeline(device="cuda"):
         "config": cfg,
         "inversion_rmse_log10_sigma": rmse,
         "inversion_net_metrics": metrics,
+        "n_ensemble": n_ens,
+        "ensemble_test_rmse_log10_sigma": [
+            m["test_rmse_log10_sigma"] for m in metrics_list],
         "final_train_loss": losses[-1],
         "turnoff": {k: float(v) for k, v in t_off.items()},
         "benchmark": benchmark,
@@ -2009,6 +2070,8 @@ def run_pipeline(device="cuda"):
         true_model=true_model,
         true_thicknesses=thicknesses,
         inverted_model=result,
+        inverted_p16=nn_p16,
+        inverted_p84=nn_p84,
         inverted_thicknesses=thicknesses,
         observed_data=(field_data_noisy if field_data_noisy is not None
                          else field_data),
@@ -2058,7 +2121,7 @@ def run_pipeline(device="cuda"):
         print("=" * 60)
         t_ref = time.time()
         run_reference_inversion(
-            inv_model=inv_model, inv_norm_stats=inv_norm_stats,
+            inv_model=inv_models, inv_norm_stats=inv_norm_stats,
             thicknesses=thicknesses, times=times,
             radius=radius_test, current=current_test,
             device=device,
