@@ -90,7 +90,7 @@ DEV_MODE = True   # True = DEV_CONFIG (Schnelltest), False = FULL_CONFIG
 
 DEV_CONFIG = {
     # Phase 0/1: Raster + Trainingsdaten (Cache aus main_clean_00 wird wiederverwendet)
-    "z_multiplier": 1.25, "first_layer": 0.39339315769072863, "z_max": 265.0,
+    "z_multiplier": 1.25, "first_layer": 0.39, "z_max": 265.0,
     "n_layer": 24,   # 23 endliche Schichten + Halbraum, Rastertiefe exakt 265 m
     "n_times": 40, "t_max_s": 0.05,
     "n_samples": 500, "seed": 42, "split": (0.6, 0.2, 0.2),
@@ -140,7 +140,7 @@ DEV_CONFIG = {
 }
 
 FULL_CONFIG = {
-    "z_multiplier": 1.25, "first_layer": 0.39339315769072863, "z_max": 265.0,
+    "z_multiplier": 1.25, "first_layer": 0.39, "z_max": 265.0,
     "n_layer": 24,   # 23 endliche Schichten + Halbraum, Rastertiefe exakt 265 m
     "n_times": 40, "t_max_s": 0.05,
     "n_samples": 500000, "seed": 42, "split": (0.6, 0.2, 0.2),
