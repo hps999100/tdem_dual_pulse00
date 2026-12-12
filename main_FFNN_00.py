@@ -110,7 +110,9 @@ DEV_CONFIG = {
     "reg_alpha_x": 0.02,      # Glaettung (log10-sigma-Differenzen) - sehr klein: fast reiner
                                # Misfit, sonst plattiert das Modell (wenig Sensitivitaet in der Tiefe)
     "reg_alpha_s": 0.001,    # Referenzmodell-Pull (log10 1e-2 = -2) - klein, sonst Bias
-    "w_clip": 1e4,           # SNR^2-Gewichtung gedeckelt
+    "w_clip": 1e4,           # SNR^2-Gewichtung gedeckelt (nur bei ffnn_chan_weight="snr2")
+    "ffnn_chan_weight": "equal",  # "equal" = alle nutzbaren Kanaele Gewicht 1 (spaete/deep-Kanaele
+                                  # staerker, gut fuer Flöz in der Tiefe); "snr2" = (|d|/noise)^2
     "n_benchmark_random": 7,     # zusaetzliche Zufalls-Untergruende im Benchmark
                                  # (3 kanonisch + 7 zufaellig = 10 Diagramme)
     "early_stop_patience": 40,   # FFNN: Abbruch, wenn Misfit diese Iterationen
@@ -150,6 +152,7 @@ FULL_CONFIG = {
     "noise_floor_k": 3.0, "n_stacks": 1024,
     "n_starts": 16, "n_iter": 300, "inv_lr": 0.05,
     "reg_alpha_x": 0.02, "reg_alpha_s": 0.001, "w_clip": 1e4,
+    "ffnn_chan_weight": "equal",  # Kanalgewichtung im FFNN-Misfit: "equal" oder "snr2"
     "n_benchmark_random": 7, "early_stop_patience": 40, "early_stop_tol": 1e-4,
     "ffnn_optimizer": "nadam",
     "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,
@@ -363,6 +366,7 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
                      lr=0.05, reg_alpha_x=0.02, reg_alpha_s=0.001, w_clip=1e4,
                      m0_warm=None, seed=42, m_ref_log10=-2.0,
                      early_stop_patience=40, early_stop_tol=1e-4,
+                     chan_weight="snr2",
                      optimizer="nadam", beta0=50.0, beta_cooling=0.97,
                      beta_min=1.0, reg_type="l1",
                      warm_frac=0.5, warm_jitter=0.3,
@@ -388,12 +392,17 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
         datas, times, radii=np.full(M, float(radius)),
         currents=np.full(M, float(current)), noise_dt=nd_M,
         noise_floor_k=noise_floor_k, dead_time=dead_time, return_mask=True)
-    snr2 = (np.abs(datas) / np.maximum(nd_M, 1e-300)) ** 2
-    w = np.where(mask, np.minimum(snr2, w_clip), 0.0)
-    for i in range(M):  # pro Modell auf mittlere Gewichtung 1 normieren
-        mi_ = mask[i]
-        if w[i][mi_].size and w[i][mi_].mean() > 0:
-            w[i] = w[i] / w[i][mi_].mean()
+    if str(chan_weight).lower() == "equal":
+        # alle nutzbaren Kanaele gleich gewichten (nur Totzeit/Floor-Maske = 0)
+        w = np.where(mask, 1.0, 0.0)
+    else:
+        # SNR^2-Gewichtung: starke (mittlere) Kanaele dominieren
+        snr2 = (np.abs(datas) / np.maximum(nd_M, 1e-300)) ** 2
+        w = np.where(mask, np.minimum(snr2, w_clip), 0.0)
+        for i in range(M):  # pro Modell auf mittlere Gewichtung 1 normieren
+            mi_ = mask[i]
+            if w[i][mi_].size and w[i][mi_].mean() > 0:
+                w[i] = w[i] / w[i][mi_].mean()
     w_t = torch.as_tensor(w, dtype=torch.float64, device=device)    # (M, n_times)
     dobs_t = torch.as_tensor(np.log10(np.abs(datas) + 1e-300),
                               dtype=torch.float64, device=device)
@@ -624,7 +633,8 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   warm_frac=cfg.get("warm_frac", 0.5),
                   warm_jitter=cfg.get("warm_jitter", 0.3),
                   focus_top_m=ftop, focus_bottom_m=fbot,
-                  focus_w_out=cfg.get("focus_w_out", 1.0))
+                  focus_w_out=cfg.get("focus_w_out", 1.0),
+                  chan_weight=cfg.get("ffnn_chan_weight", "snr2"))
     print(f"  FFNN kalt: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
     r_cold = invert_ffnn_multi(C, datas, times, radius_test, current_test,
                               device, m0_warm=None, **common)
