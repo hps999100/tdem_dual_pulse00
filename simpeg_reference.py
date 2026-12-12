@@ -50,9 +50,8 @@ def build_inputs(n, seed, cfg):
     # sich, d.h. der Dateiname haengt davon ab, welcher Lauf zuletzt lief)
     cache = None
     for cfg_try in (cfg, m.FULL_CONFIG):
-        cand = os.path.join(
-            "tdem_results",
-            f"training_data_n{cfg_try['n_samples']}_s{seed}.json")
+        cand = m.training_cache_name(cfg_try["n_samples"], seed,
+                                     cfg_try["sigma_range"])
         if os.path.exists(cand):
             cache = cand
             break

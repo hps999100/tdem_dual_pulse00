@@ -48,7 +48,7 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default=os.path.join("tdem_results", "tdem_dataset"),
                     help="Ausgabepraefix (ohne Endung) -> .npz + .json")
-    ap.add_argument("--sigma-min", type=float, default=1e-3)
+    ap.add_argument("--sigma-min", type=float, default=1e-4)
     ap.add_argument("--sigma-max", type=float, default=10.0)
     ap.add_argument("--radius-min", type=float, default=10.0)
     ap.add_argument("--radius-max", type=float, default=100.0)

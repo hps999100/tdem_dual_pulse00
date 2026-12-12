@@ -132,7 +132,7 @@ DEV_CONFIG = {
     # Phase 1: Datengenerierung
     "n_samples": 500,                        # Trainingsproben (DEV: klein fuer schnelles Testen)
     "n_times": 25,                           # Zeitkanaele 1e-5 bis 20e-3 s
-    "sigma_range": (1e-3, 10.0),             # Leitfaehigkeit S/m (log-uniform)
+    "sigma_range": (1e-4, 10.0),             # Leitfaehigkeit S/m (log-uniform; 1e-4 kommt in der Natur vor)
     "n_workers": None,                       # CPU-Kerne (None = automatisch)
     # Reproduzierbarkeit + Data Partitioning:
     "seed": 42,                              # Seed fuer Datengenerierung
@@ -193,7 +193,7 @@ FULL_CONFIG = {
     # Phase 1: Datengenerierung
     "n_samples": 100000,
     "n_times": 25,
-    "sigma_range": (1e-3, 10.0),
+    "sigma_range": (1e-4, 10.0),
     "n_workers": None,
     "seed": 42,                              # Seed Datengenerierung + Split
     "split": (0.6, 0.2, 0.2),                # Learning / Validation / Testing
@@ -223,7 +223,7 @@ FULL_CONFIG = {
     # Phase 3D: Referenz-Inversion (SimPEG)
     "klassische_inversion": True,            # True = Referenz-Inversion mit
                                              # SimPEG im Produktionslauf
-    "n_reference_models": 3,                 # SimPEG nur fuer wenige
+    "n_reference_models": 10,                 # SimPEG nur fuer wenige
                                              # Testfaelle am Ende (Phase 3E)
     "max_iter_simpeg": 150,                  # s. DEV_CONFIG-Kommentar
 }
@@ -265,7 +265,7 @@ def make_fixed_layer_mesh(z_multiplier=1.5, first_layer=1.0, z_max=258.0):
 
 
 def generate_random_1d_model(n_layer,
-                              sigma_range=(1e-3, 10.0)):
+                              sigma_range=(1e-4, 10.0)):
     """Generiert ein zufaelliges Leitfaehigkeitsmodell auf festem Raster.
 
     Die Schichtdicken kommen NICHT als Parameter - sie sind durch das
@@ -467,9 +467,19 @@ def _init_worker(worker_args):
     _WORKER_ARGS = worker_args
 
 
+def training_cache_name(n_samples, seed, sigma_range):
+    """Dateiname des Trainings-JSON-Cache. Enthaelt n, seed UND sigma_range,
+    damit nach einer Aenderung des sigma-Bereichs keine alten Daten geladen
+    werden (vor jedem Lauf wird geprueft, ob passende Daten existieren)."""
+    return os.path.join(
+        "tdem_results",
+        f"training_data_n{n_samples}_s{seed}"
+        f"_sig{sigma_range[0]:g}-{sigma_range[1]:g}.json")
+
+
 def generate_training_data_1d(n_samples, times, src_location, rx_location,
                                thicknesses,
-                               sigma_range=(1e-3, 10.0),
+                               sigma_range=(1e-4, 10.0),
                                radius=20.0, current=5.0,
                                n_workers=None, seed=42,
                                output_file="tdem_1d_training_data.npz",
@@ -477,7 +487,7 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
     """Generiert einen 1D-Trainingsdatensatz auf festem Raster (multi-core).
 
     Trainingsmodelle: NUR zufaelliger Untergrund - jede Schicht unabhaengig
-    log-uniform aus sigma_range (z. B. 0.001-10 S/m).
+    log-uniform aus sigma_range (z. B. 1e-4 bis 10 S/m).
 
     Parameter:
         n_samples: Anzahl der Proben
@@ -837,7 +847,7 @@ def train_inversion_mlp(responses, models, times, n_model_params,
 
 
 def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
-                  device="cuda", dead_time=0.0, sigma_bounds=(1e-3, 10.0)):
+                  device="cuda", dead_time=0.0, sigma_bounds=(1e-4, 10.0)):
     """Direkte Inversion einer Abklingkurve mit dem trainierten InvNet.
 
     Parameter:
@@ -1084,7 +1094,7 @@ def make_background_model(thicknesses, seed=None):
 
     Gegenstueck zu make_test_model fuer die Geisterfloez-Diagnose:
     Gradation oder leichte Zufallsstruktur aus dem vollen
-    Hintergrundbereich (1e-3 bis 0.1 S/m), aber keine Graphit-
+    Hintergrundbereich (1e-4 bis 0.1 S/m), aber keine Graphit-
     Signatur. Die Multi-Test-Auswertung muss hier den invertierten
     Peak als Fehlalarm zaehlen (Geisterpeak-Rate).
 
@@ -1286,7 +1296,7 @@ def invert_simpeg_1d(thicknesses, times, observed_data,
     )
     dmis = data_misfit.L2DataMisfit(data=data_obj, simulation=sim)
     # Beschraenkter Optimierer mit Modellgrenzen im log-Raum:
-    # sigma in [1e-3, 10] (Trainingsbereich des Surrogates).
+    # sigma in [1e-4, 10] (Trainingsbereich des Inversions-NN).
     # SimPEG bietet KEINEN L-BFGS-B; ProjectedGradient ist der
     # einzige bound-constrained Optimierer. Das fruehere Bound-
     # Zickzack (Checkerboard 10/0.001) kam vom unregularisierten
@@ -1294,7 +1304,7 @@ def invert_simpeg_1d(thicknesses, times, observed_data,
     # beta0=1.0 plus BetaSchedule unten, NICHT durch den Optimierer.
     opt = optimization.ProjectedGradient(
         maxIter=max_iter, maxIterLS=20,
-        lower=np.log(1e-3), upper=np.log(10.0),
+        lower=np.log(1e-4), upper=np.log(10.0),
     )
     inv_prob = inverse_problem.BaseInvProblem(dmis, reg, opt)
     # beta0=1 (statt 1e-2): geglaettet starten, dann per Schedule
@@ -1315,6 +1325,43 @@ def invert_simpeg_1d(thicknesses, times, observed_data,
         print(f"  SimPEG-Inversion fehlgeschlagen "
               f"({type(e).__name__}: {e})")
         return None, None
+
+
+def simpeg_inv_cache_load(cache_file):
+    if cache_file and os.path.exists(cache_file):
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
+                       key,
+                       cache_file=os.path.join("tdem_results",
+                                                "simpeg_inv_cache.json"),
+                       noise_dt=None, noise=True, max_iter=50):
+    """SimPEG-Inversion mit JSON-Cache. Vor dem Lauf wird geprueft, ob fuer
+    `key` schon ein Ergebnis vorliegt (dann KEIN SimPEG-Lauf); sonst wird
+    invertiert und das Ergebnis gespeichert."""
+    cache = simpeg_inv_cache_load(cache_file)
+    hit = cache.get(key)
+    if hit is not None and hit.get("simpeg_model") is not None:
+        print(f"  SimPEG-Inv aus Cache (kein SimPEG-Lauf): {key}")
+        return np.array(hit["simpeg_model"]), np.array(hit["simpeg_dpred"])
+    model, dpred = invert_simpeg_1d(
+        thicknesses, times, observed_data, radius=radius, current=current,
+        noise_dt=noise_dt, noise=noise, max_iter=max_iter)
+    cache[key] = {
+        "simpeg_model": None if model is None else model.tolist(),
+        "simpeg_dpred": None if dpred is None else dpred.tolist(),
+    }
+    if cache_file:
+        os.makedirs(os.path.dirname(cache_file) or ".", exist_ok=True)
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump(cache, f, default=str)
+    return model, dpred
 
 
 def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
@@ -1359,10 +1406,12 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
             observed_data = add_receiver_noise(
                 observed_data, times, n_stacks=n_stacks, seed=seed + 10000)
 
-        # 1) klassische SimPEG-Inversion (Referenz, minuten-schnell)
-        simpeg_model, _ = invert_simpeg_1d(
-            thicknesses, times, observed_data,
-            radius=radius, current=current,
+        # 1) klassische SimPEG-Inversion (Referenz, minuten-schnell);
+        #    Ergebnis-Cache: vor dem Lauf pruefen, ob schon gerechnet
+        skey = (f"ref:seed{seed}:r{radius:.3f}:i{current:.3f}"
+                f":mi{max_iter_simpeg}:n{int(noise)}:st{n_stacks}")
+        simpeg_model, _ = simpeg_inv_cached(
+            thicknesses, times, observed_data, radius, current, skey,
             noise_dt=noise_dt, noise=noise, max_iter=max_iter_simpeg)
         # 2) Inversions-NN (ein Durchlauf)
         nn_model = invert_direct(
@@ -1496,7 +1545,7 @@ def run_speed_benchmark(inv_model, inv_norm_stats, thicknesses, times,
         dead_time = turnoff_exclusion_time(radius, current)["t_excl"]
     rows = []
     for k in range(n_models):
-        m = generate_random_1d_model(n_layer, (1e-3, 10.0))
+        m = generate_random_1d_model(n_layer, (1e-4, 10.0))
         t0 = time.time()
         d = run_1d_tdem_forward(thicknesses, m, times, src_location,
                                 rx_location, radius=radius, current=current)
@@ -1613,9 +1662,8 @@ def run_pipeline(device="cuda"):
         n_workers=cfg["n_workers"],
         seed=cfg.get("seed", 42),
         output_file=data_file,
-        cache_json=os.path.join(
-            "tdem_results",
-            f"training_data_n{cfg['n_samples']}_s{cfg.get('seed', 42)}.json"),
+        cache_json=training_cache_name(cfg["n_samples"], cfg.get("seed", 42),
+                                       cfg["sigma_range"]),
     )
     print(f"Phase 1 abgeschlossen ({time.time() - t0:.1f}s)")
 
@@ -1729,14 +1777,16 @@ def run_pipeline(device="cuda"):
             )
         # SimPEG-Referenz auf der Feld-Kurve (ggf. verrauscht)
         simpeg_model = None
-        if klassisch:  # teure SimPEG-Inversion nur wenn eingeschaltet
-            simpeg_model, _ = invert_simpeg_1d(
+        if klassisch:  # teure SimPEG-Inversion nur wenn eingeschaltet (Cache!)
+            skey = (f"bench:{name}:r{radius_test:.3f}:i{current_test:.3f}"
+                    f":mi{cfg.get('max_iter_simpeg', 150)}"
+                    f":noise{int(field_data_noisy is not None)}")
+            simpeg_model, _ = simpeg_inv_cached(
                 thicknesses, times,
                 field_data_noisy if field_data_noisy is not None
                 else field_data,
-                radius=radius_test, current=current_test,
-                noise=False, max_iter=cfg.get("max_iter_simpeg", 150),
-            )
+                radius_test, current_test, skey,
+                noise=False, max_iter=cfg.get("max_iter_simpeg", 150))
         entry = {
             "name": name,
             "true_model": true_model.tolist(),

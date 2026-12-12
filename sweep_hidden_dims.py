@@ -104,7 +104,8 @@ def main():
     # --- Datensatz EINMAL generieren (SimPEG, fixer seed) und cachen ---
     data_file = os.path.join(
         SWEEP["out_dir"],
-        f"sweep_data_n{SWEEP['n_samples']}_s{SWEEP['seed']}.npz")
+        f"sweep_data_n{SWEEP['n_samples']}_s{SWEEP['seed']}"
+        f"_sig{cfg['sigma_range'][0]:g}-{cfg['sigma_range'][1]:g}.npz")
     if os.path.exists(data_file):
         d = np.load(data_file)
         models, responses = d["models"], d["responses"]
