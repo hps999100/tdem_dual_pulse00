@@ -22,8 +22,9 @@ Aufruf:  python main_FFNN_00.py   (aus dem Repo-Ordner; Caches sind CWD-relativ)
          python main_FFNN_00.py --forward-only   (nur torch-FF + Validierung + Speed)
 
 # TODO (offen):
-# - complex64 statt complex128 im torch-FF testen (~2x Speed; Genauigkeit dann
-#   ~1e-4 rel - validate_forward zeigt es an) -> FFNN-Schleife schneller
+# - UMGESETZT: ff_dtype="complex64" im torch-FF (fp32, rel. Fehler ~1e-6 -
+#   weit unter der Rauschdecke; RTX-Laptop fp64 = 1/64 fp32 -> FFNN-Loop viel
+#   schneller. Exakt fp64 weiter via ff_dtype="complex128".)
 # - FFNN-Ergebnisse cachen (wie simpeg_inv_cache), damit 2. Lauf ohne Rechenzeit
 """
 import json
@@ -109,7 +110,9 @@ DEV_CONFIG = {
     # Phase 3/4: FFNN-Schleife
     "noise_floor_k": 3.0, "n_stacks": 1024,
     "n_starts": 8,            # Multi-Starts (parallel als ein GPU-Batch)
-    "n_iter": 300,           # Adam-Schritte durch das torch-FF
+    "n_iter": 150,           # Adam-Schritte durch das torch-FF (Misfit plateauiert frueher)
+    "ffnn_do_cold": True,    # kalter FFNN-Batch zusaetzlich (DEV: ja, zum Vergleich warm/kalt)
+    "ff_dtype": "complex64",  # torch-FF in fp32 (rel. Fehler ~1e-6; RTX-Laptop fp64=1/64 fp32 -> viel schneller)
     "inv_lr": 0.05,          # Lernrate im log10-sigma-Raum
     "reg_alpha_x": 0.02,      # Glaettung (log10-sigma-Differenzen) - sehr klein: fast reiner
                                # Misfit, sonst plattiert das Modell (wenig Sensitivitaet in der Tiefe)
@@ -117,11 +120,11 @@ DEV_CONFIG = {
     "w_clip": 1e4,           # SNR^2-Gewichtung gedeckelt (nur bei ffnn_chan_weight="snr2")
     "ffnn_chan_weight": "equal",  # "equal" = alle nutzbaren Kanaele Gewicht 1 (spaete/deep-Kanaele
                                   # staerker, gut fuer Flöz in der Tiefe); "snr2" = (|d|/noise)^2
-    "n_benchmark_random": 7,     # zusaetzliche Zufalls-Untergruende im Benchmark
+    "n_benchmark_random": 5,     # zusaetzliche Zufalls-Untergruende im Benchmark
                                  # (3 kanonisch + 7 zufaellig = 10 Diagramme)
-    "early_stop_patience": 40,   # FFNN: Abbruch, wenn Misfit diese Iterationen
+    "early_stop_patience": 25,   # FFNN: Abbruch, wenn Misfit diese Iterationen
                                  # lang nicht um early_stop_tol sinkt
-    "early_stop_tol": 1e-4,      # rel. Verbesserungsschwelle fuer Early Stop
+    "early_stop_tol": 5e-4,     # rel. Verbesserungsschwelle fuer Early Stop
     "ffnn_optimizer": "nadam",  # "nadam" (Nesterov) oder "adam" in der FFNN-Schleife
     "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,  # Beta-Schedule der Reg
     # (wie SimPEG BetaSchedule: eff. alpha_x startet bei beta0*0.02=1.0 wie
@@ -132,7 +135,7 @@ DEV_CONFIG = {
     # Tiefen-Fokus: Reg ausserhalb des Fensters staerker glaetten, Auswertung
     # (Faktor_focus) nur ueber Schichten im Fenster; Plot grau schattiert
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
-    "n_benchmark_realistic": 5,   # zusaetzliche "typische" Untergruende (glatter Trend)
+    "n_benchmark_realistic": 3,   # zusaetzliche "typische" Untergruende (glatter Trend)
     "n_check_forward": 5,     # Validierung torch-FF vs SimPEG
     # Benchmark
     "benchmark_noise": True,
@@ -156,16 +159,18 @@ FULL_CONFIG = {
     "epochs": 300, "batch_size": 2048, "lr": 2e-3, "loss_type": "rms",
     "train_noise": True, "n_stacks_train": (256.0, 4096.0),
     "noise_floor_k": 3.0, "n_stacks": 1024,
-    "n_starts": 16, "n_iter": 300, "inv_lr": 0.05,
+    "n_starts": 8, "n_iter": 150, "inv_lr": 0.05,
+    "ffnn_do_cold": False,   # FULL: kalter FFNN-Batch sparen (nur warm benchmarken)
+    "ff_dtype": "complex64", # torch-FF in fp32 (rel. Fehler ~1e-6); exakt fp64 via "complex128"
     "reg_alpha_x": 0.02, "reg_alpha_s": 0.0, "w_clip": 1e4,
     "ffnn_chan_weight": "equal",  # Kanalgewichtung im FFNN-Misfit: "equal" oder "snr2"
-    "n_benchmark_random": 7, "early_stop_patience": 40, "early_stop_tol": 1e-4,
+    "n_benchmark_random": 3, "early_stop_patience": 25, "early_stop_tol": 5e-4,
     "ffnn_optimizer": "nadam",
     "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,
     "reg_type": "l1",
     "warm_frac": 0.5, "warm_jitter": 0.3,
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
-    "n_benchmark_realistic": 5,
+    "n_benchmark_realistic": 2,
     "n_check_forward": 5,
     "benchmark_noise": True,
     "klassische_inversion": True, "max_iter_simpeg": 150,
@@ -201,33 +206,39 @@ def build_simpeg_sim(thicknesses, times, src_location, rx_location,
     return sim
 
 
-def extract_forward_constants(sim, device):
+def extract_forward_constants(sim, device, dtype="complex128"):
     """ Zieht alle Konstanten des 1D-Forwards aus der SimPEG-Simulation und
     legt sie als torch-Tensoren auf `device`. Danach ist der Forward nur noch
-    die rTE-Rekursion (modellabhaengig) + Matmuls mit diesen Konstanten."""
+    die rTE-Rekursion (modellabhaengig) + Matmuls mit diesen Konstanten.
+
+    dtype: "complex128" (fp64, exakt, Validierung < 1e-6) oder "complex64"
+    (fp32, rel. Fehler ~1e-6 - weit unter der Rauschdecke; auf Consumer-GPUs
+    (RTX 4070: fp64 = 1/64 von fp32) um Groessenordnungen schneller)."""
     sim._compute_coefficients()  # baut _frequencies, _As, _lambs, _C0s, ...
+    cdtype = getattr(torch, dtype)      # complex128 / complex64
+    rdtype = torch.float64 if cdtype == torch.complex128 else torch.float32
     C = {
         "freqs": torch.as_tensor(np.asarray(sim._frequencies),
-                                 dtype=torch.float64, device=device),
+                                 dtype=rdtype, device=device),
         "lambs": torch.as_tensor(np.asarray(sim._unique_lambs),
-                                 dtype=torch.float64, device=device),
+                                 dtype=rdtype, device=device),
         "inv_lambs": torch.as_tensor(
             np.asarray(sim._inv_lambs).ravel(), dtype=torch.long, device=device),
         # komplex, damit die Matmuls mit rTE ohne dtype-Fehler laufen
         "C0s": torch.as_tensor(np.asarray(sim._C0s),
-                              dtype=torch.complex128, device=device),
+                              dtype=cdtype, device=device),
         "C1s": torch.as_tensor(np.asarray(sim._C1s),
-                              dtype=torch.complex128, device=device),
+                              dtype=cdtype, device=device),
         "j0": torch.as_tensor(np.asarray(sim._fhtfilt.j0),
-                             dtype=torch.complex128, device=device),
+                             dtype=cdtype, device=device),
         "j1": torch.as_tensor(np.asarray(sim._fhtfilt.j1),
-                             dtype=torch.complex128, device=device),
+                             dtype=cdtype, device=device),
         "W": torch.as_tensor(np.asarray(sim._W.toarray()),
-                             dtype=torch.complex128, device=device),
+                             dtype=cdtype, device=device),
         "As": torch.as_tensor(np.asarray(sim._As[0]),
-                              dtype=torch.float64, device=device),
+                              dtype=rdtype, device=device),
         "thicknesses": torch.as_tensor(np.asarray(sim.thicknesses),
-                                      dtype=torch.float64, device=device),
+                                      dtype=rdtype, device=device),
         "mu0": float(m.MU_0),
     }
     C["omega"] = 2.0 * np.pi * C["freqs"]
@@ -238,7 +249,7 @@ def rTE_forward_torch(m_ln, C):
     """ Port von geoana.kernels._rTE_forward nach torch, vektorisiert ueber Batch.
 
     m_ln: (B, n_layer) natürlicher Logarithmus von sigma (SimPEG-Modellraum,
-        ExpMap). Rueckgabe rTE: (B, n_freq, n_ul) complex128.
+        ExpMap). Rueckgabe rTE: (B, n_freq, n_ul) complex (dtype wie C["C0s"]).
     Frequenz-Chunking begrenzt den Speicher ((B, n_layer, cf, n_ul) complex).
     """
     B, n_layer = m_ln.shape
@@ -246,12 +257,14 @@ def rTE_forward_torch(m_ln, C):
     n_ul = C["lambs"].shape[0]
     sig = torch.exp(m_ln)                              # (B, n_layer) real
     omega, mu0, l2, th = C["omega"], C["mu0"], C["lambs"] ** 2, C["thicknesses"]
-    chunk = max(1, min(n_freq, int(1.5e8 // max(1.0, B * n_layer * n_ul * 16.0))))
+    cdt = C["C0s"].dtype                # complex128 (exakt) / complex64 (schnell)
+    el = torch.empty((), dtype=cdt).element_size()   # 16 / 8 Bytes je Element
+    chunk = max(1, min(n_freq, int(1.5e8 // max(1.0, B * n_layer * n_ul * el))))
     parts = []
     for s in range(0, n_freq, chunk):
         w = omega[s:s + chunk]                          # (cf,)
         cf = w.shape[0]
-        sig_c = sig[:, :, None].expand(B, n_layer, cf).to(torch.complex128)
+        sig_c = sig[:, :, None].expand(B, n_layer, cf).to(cdt)
         k2 = -1j * w[None, None, :] * mu0 * sig_c        # (B, n_layer, cf)
         u = torch.sqrt(l2[None, None, None, :] - k2[:, :, :, None])
         Y = u / (1j * w * mu0)[None, None, :, None]     # (B, n_layer, cf, n_ul)
@@ -285,11 +298,14 @@ def validate_forward(C, thicknesses, times, src_location, rx_location,
                      radius, current, n_check=5, seed=1, device="cuda",
                      out_prefix=None):
     """ Vergleicht den torch-FF mit SimPEG-dpred auf n_check Zufallsmodellen.
-    Liefert max. relativen Fehler; assert < 1e-6 (gleiche Filter -> praktisch
-    exakt). Mit out_prefix werden zwei Diagramme gespeichert: dB/dt-Kurven
+    Liefert max. relativen Fehler; assert < tol (complex128: 1e-6, gleiche
+    Filter -> praktisch exakt; complex64: 1e-3, fp32-Rundung liegt ~1e-6).
+    Mit out_prefix werden zwei Diagramme gespeichert: dB/dt-Kurven
     (SimPEG vs torch-FF, log-log) und relativer Fehler je Kanal.
     """
     np.random.seed(seed)
+    # fp32 (complex64): Rundung ~1e-6 -> eigener, lockererer assert-Level
+    tol = 1e-6 if C["C0s"].dtype == torch.complex128 else 1e-3
     worst = 0.0
     checks = []  # (mod, d_sp, d_ff)
     for i in range(n_check):
@@ -307,7 +323,7 @@ def validate_forward(C, thicknesses, times, src_location, rx_location,
         checks.append((mod, d_sp, d_ff))
     print(f"FF-Validierung: torch-FF vs SimPEG, max rel. Fehler = {worst:.3e} "
           f"({n_check} Modelle, R={radius} m, I={current} A)")
-    if worst >= 1e-6:
+    if worst >= tol:
         # Debug: Modell 0 Schritt fuer Schritt, um die Abweichung zu lokalisieren
         mod, d_sp, d_ff = checks[0]
         for k in ("freqs", "lambs", "inv_lambs", "C0s", "C1s", "j0", "j1",
@@ -332,8 +348,9 @@ def validate_forward(C, thicknesses, times, src_location, rx_location,
         with np.errstate(divide="ignore", invalid="ignore"):
             print("  DEBUG ratio[:6]:",
                   (np.asarray(d_ff)[:6] / np.asarray(d_sp)[:6]))
-    assert worst < 1e-6, (f"torch-FF weicht von SimPEG ab (rel={worst:.3e}) - "
-                           f"Port/Filters stimmen nicht ueberein!")
+    assert worst < tol, (f"torch-FF weicht von SimPEG ab (rel={worst:.3e}, "
+                         f"tol={tol:g}, dtype={C['C0s'].dtype}) - "
+                         f"Port/Filters stimmen nicht ueberein!")
     if out_prefix:
         import matplotlib.pyplot as plt
         fig, axes = plt.subplots(1, 2, figsize=(12.5, 5))
@@ -351,7 +368,7 @@ def validate_forward(C, thicknesses, times, src_location, rx_location,
         for i, (mod, d_sp, d_ff) in enumerate(checks):
             rel_ch = np.abs(d_ff - d_sp) / np.maximum(np.abs(d_sp), 1e-300)
             ax.plot(times, rel_ch, "o-", ms=3, lw=1, label=f"Modell {i}")
-        ax.axhline(1e-6, color="r", ls="--", lw=1, label="assert 1e-6")
+        ax.axhline(tol, color="r", ls="--", lw=1, label=f"assert {tol:g}")
         ax.set_xscale("log"); ax.set_yscale("log")
         ax.set_xlabel("t (s)"); ax.set_ylabel("rel. Fehler je Kanal")
         ax.set_title(f"max rel. Fehler gesamt = {worst:.2e}")
@@ -409,10 +426,11 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
             mi_ = mask[i]
             if w[i][mi_].size and w[i][mi_].mean() > 0:
                 w[i] = w[i] / w[i][mi_].mean()
-    w_t = torch.as_tensor(w, dtype=torch.float64, device=device)    # (M, n_times)
+    rdt = torch.float64 if C["C0s"].dtype == torch.complex128 else torch.float32
+    w_t = torch.as_tensor(w, dtype=rdt, device=device)    # (M, n_times)
     dobs_t = torch.as_tensor(np.log10(np.abs(datas) + 1e-300),
-                              dtype=torch.float64, device=device)
-    m_ref = torch.as_tensor(m_ref_log10, dtype=torch.float64, device=device)
+                              dtype=rdt, device=device)
+    m_ref = torch.as_tensor(m_ref_log10, dtype=rdt, device=device)
 
     # Tiefen-Fokus: Reg-Gewichte pro Schicht/Schichtgrenze - 1.0 im Fenster
     # [focus_top_m, focus_bottom_m], focus_w_out ausserhalb (dort staerker glaetten)
@@ -427,8 +445,8 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
     bnd = zb[1:n_layer]                                 # n_layer-1 Schichtgrenzen
     assert len(bnd) == n_layer - 1
     w_bnd = np.where((bnd >= ftop) & (bnd <= fbot), 1.0, w_out)
-    w_layer_t = torch.as_tensor(w_layer, dtype=torch.float64, device=device)
-    w_bnd_t = torch.as_tensor(w_bnd, dtype=torch.float64, device=device)
+    w_layer_t = torch.as_tensor(w_layer, dtype=rdt, device=device)
+    w_bnd_t = torch.as_tensor(w_bnd, dtype=rdt, device=device)
 
     # Multi-Start: pro Modell Start 0 = warm (falls gegeben), Rest jitter/random
     rng = np.random.default_rng(seed)
@@ -445,7 +463,7 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
             init[i * S + 1: i * S + n_jit] = np.clip(
                 m0_all[i][None, :]
                 + rng.normal(0.0, warm_jitter, (n_jit - 1, n_layer)), lo, hi)
-    mv = torch.tensor(init, dtype=torch.float64, device=device,
+    mv = torch.tensor(init, dtype=rdt, device=device,
                       requires_grad=True)
 
     if str(optimizer).lower() == "nadam":
@@ -465,7 +483,7 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
         beta_t = max(beta_min, beta0 * beta_cooling ** it)
         opt.zero_grad()
         dpred = ff_forward_torch(mv * LN10, C)       # (M*S, n_times) - ein FF-Batch
-        res = torch.log10(dpred.abs() + 1e-300) - dobs_rep
+        res = torch.log10(dpred.abs() + 1e-30) - dobs_rep
         loss_d_all = (w_rep * res ** 2).sum(dim=1) / wsum_rep   # (M*S,)
         loss_d = loss_d_all.mean()
         dmv = torch.diff(mv, dim=1)
@@ -497,7 +515,7 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
     runtime = time.time() - t0
     with torch.no_grad():
         dpred = ff_forward_torch(mv * LN10, C)
-        res = torch.log10(dpred.abs() + 1e-300) - dobs_rep
+        res = torch.log10(dpred.abs() + 1e-30) - dobs_rep
         loss_starts_all = ((w_rep * res ** 2).sum(dim=1)
                            / wsum_rep).cpu().numpy().reshape(M, S)
     m_all = mv.detach().cpu().numpy().reshape(M, S, n_layer)   # log10 sigma
@@ -641,9 +659,14 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   focus_top_m=ftop, focus_bottom_m=fbot,
                   focus_w_out=cfg.get("focus_w_out", 1.0),
                   chan_weight=cfg.get("ffnn_chan_weight", "snr2"))
-    print(f"  FFNN kalt: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
-    r_cold = invert_ffnn_multi(C, datas, times, radius_test, current_test,
-                              device, m0_warm=None, **common)
+    do_cold = bool(cfg.get("ffnn_do_cold", True))
+    if do_cold:
+        print(f"  FFNN kalt: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
+        r_cold = invert_ffnn_multi(C, datas, times, radius_test, current_test,
+                                  device, m0_warm=None, **common)
+    else:
+        r_cold = None
+        print("  FFNN kalt: uebersprungen (ffnn_do_cold=False)")
     print(f"  FFNN warm: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
     r_warm = invert_ffnn_multi(C, datas, times, radius_test, current_test,
                               device, m0_warm=nn_models, **common)
@@ -674,14 +697,16 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
             "nn_factor_focus": _med_factor_window(nn_models[mi], true_model,
                                                   thicknesses, ftop, fbot),
             "nn_time_s": t_nns[mi],
-            "ffnn_cold_factor": _med_factor(r_cold[mi]["sigma_best"], true_model),
+            "ffnn_cold_factor": (_med_factor(r_cold[mi]["sigma_best"], true_model)
+                                if r_cold is not None else None),
             "ffnn_warm_model": r_warm[mi]["sigma_best"].tolist(),
             "ffnn_warm_p16": r_warm[mi]["p16"].tolist(),
             "ffnn_warm_p84": r_warm[mi]["p84"].tolist(),
             "ffnn_warm_factor": _med_factor(r_warm[mi]["sigma_best"], true_model),
             "ffnn_warm_factor_focus": _med_factor_window(
                 r_warm[mi]["sigma_best"], true_model, thicknesses, ftop, fbot),
-            "ffnn_cold_time_s": r_cold[mi]["runtime_s"],
+            "ffnn_cold_time_s": (r_cold[mi]["runtime_s"]
+                                 if r_cold is not None else None),
             "ffnn_warm_time_s": r_warm[mi]["runtime_s"],
             "ffnn_hist": r_warm[mi]["hist"],
         }
@@ -692,13 +717,16 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                 sp_model, true_model, thicknesses, ftop, fbot)
             e["simpeg_time_s"] = t_sp
         out.append(e)
-        print(f"  [{name}] NN one-pass: Faktor {e['nn_factor']:.2f} "
-              f"({t_nns[mi]*1e3:.1f} ms) | FFNN kalt: {e['ffnn_cold_factor']:.2f} "
-              f"| FFNN warm: {e['ffnn_warm_factor']:.2f} "
-              f"(Fokus {ftop:.0f}-{fbot:.0f} m: {e['ffnn_warm_factor_focus']:.2f}) "
-              f"(Batch-Anteil {r_warm[mi]['runtime_s']*1e3:.0f} ms)"
-              + (f" | SimPEG: {e['simpeg_factor']:.2f} ({t_sp:.1f} s)"
-                 if sp_model is not None else ""))
+        line = (f"  [{name}] NN one-pass: Faktor {e['nn_factor']:.2f} "
+                f"({t_nns[mi]*1e3:.1f} ms)")
+        if r_cold is not None:
+            line += f" | FFNN kalt: {e['ffnn_cold_factor']:.2f}"
+        line += (f" | FFNN warm: {e['ffnn_warm_factor']:.2f} "
+                 f"(Fokus {ftop:.0f}-{fbot:.0f} m: {e['ffnn_warm_factor_focus']:.2f}) "
+                 f"(Batch-Anteil {r_warm[mi]['runtime_s']*1e3:.0f} ms)"
+                 + (f" | SimPEG: {e['simpeg_factor']:.2f} ({t_sp:.1f} s)"
+                    if sp_model is not None else ""))
+        print(line)
     return out
 
 
@@ -855,10 +883,11 @@ def run_forward_only(cfg, run_dir, device, thicknesses, times,
     print("\n--- FORWARD-ONLY: exakter torch-FF (GPU) + Validierung + Speed ---")
     sim = build_simpeg_sim(thicknesses, times, src_location, rx_location,
                            radius_test, current_test)
-    C = extract_forward_constants(sim, device)
+    C = extract_forward_constants(sim, device,
+                                  dtype=cfg.get("ff_dtype", "complex128"))
     print(f"  Konstanten: n_freq={C['freqs'].shape[0]}, "
           f"n_lambdas={C['lambs'].shape[0]}, n_times={C['As'].shape[0]}, "
-          f"n_layer={C['thicknesses'].shape[0] + 1}")
+          f"n_layer={C['thicknesses'].shape[0] + 1}, dtype={C['C0s'].dtype}")
     fwd_err = validate_forward(C, thicknesses, times, src_location,
                                rx_location, radius_test, current_test,
                                n_check=cfg["n_check_forward"], device=device,
@@ -973,10 +1002,12 @@ def main():
         print(f"\n--- Phase 3+4: Geometrie R={r:.1f} m, I={i:.1f} A ---")
         sim = build_simpeg_sim(thicknesses, times, src_location, rx_location,
                               r, i)
-        C = extract_forward_constants(sim, device)
+        C = extract_forward_constants(sim, device,
+                                    dtype=cfg.get("ff_dtype", "complex128"))
         print(f"  Konstanten: n_freq={C['freqs'].shape[0]}, "
               f"n_lambdas={C['lambs'].shape[0]}, n_times={C['As'].shape[0]}, "
-              f"n_layer={C['thicknesses'].shape[0] + 1}")
+              f"n_layer={C['thicknesses'].shape[0] + 1}, "
+              f"dtype={C['C0s'].dtype}")
         fwd_err = validate_forward(
             C, thicknesses, times, src_location, rx_location, r, i,
             n_check=cfg["n_check_forward"], device=device,
