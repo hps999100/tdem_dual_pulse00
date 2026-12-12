@@ -581,6 +581,11 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
         seed_i = int(cfg["seed"]) + 200 + i
         test_models.append((f"Realistisch seed={seed_i}",
                             make_realistic_model(thicknesses, seed=seed_i)))
+    # Defensiv: jedes Testmodell muss n_layer Werte haben (12 Schichten + Halbraum)
+    for _nm, _tm in test_models:
+        assert len(_tm) == n_layer, \
+            f"Modell {_nm}: {len(_tm)} sigma-Werte != n_layer={n_layer} " \
+            f"(alte Datei? bitte git pull im Repo-Ordner)"
 
     # Daten + one-pass NN pro Modell
     names, true_models, datas, field_datas, nn_models, t_nns = [], [], [], [], [], []
