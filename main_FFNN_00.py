@@ -777,11 +777,20 @@ def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
     print(f"Modell-Diagramme: {out_prefix}_models.(png/pdf) + "
           f"{out_prefix}_models_logdepth.(png/pdf) (log-Tiefe)")
 
-    # Daten-Fit: wahre Forward vs FFNN/NN/SimPEG-Forward (pro Modell eine Farbe,
-    # FF-Rechnungen aller Modelle gebatcht in je EINEM GPU-Durchlauf) + Losskurve
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-    ax = axes[0]
+    # Daten-Fit: EIN kleines Panel PRO Modell in EINEM Gesamtbild (nicht
+    # ueberlagert -> uebersichtlich), letztes Panel = FFNN-Misfit-Verlauf.
+    # FF-Rechnungen aller Modelle gebatcht in je EINEM GPU-Durchlauf.
+    from matplotlib.lines import Line2D
+    n = len(benchmark)
+    ncols = 5
+    nrows = int(np.ceil((n + 1) / ncols))
+    fig, axes = plt.subplots(nrows, ncols,
+                             figsize=(3.1 * ncols, 2.5 * nrows), sharex=True)
+    axes = np.atleast_1d(axes).ravel()
+    for ax in axes[n + 1:]:
+        ax.axis("off")
     t = np.asarray(times)
+    nd = m.compute_noise_dt(t, n_stacks=n_stacks)
 
     def _ff_batch(key):
         mods = np.array([e[key] for e in benchmark], dtype=np.float64)
@@ -794,40 +803,44 @@ def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
     ff_nn = _ff_batch("nn_model")
     has_sp = all("simpeg_model" in e for e in benchmark)
     ff_sp = _ff_batch("simpeg_model") if has_sp else None
-    for i, e in enumerate(benchmark):
-        c = plt.cm.tab20(i / max(1, len(benchmark) - 1))
-        ax.plot(t, np.abs(e["field_data"]), color="k", lw=1.1, alpha=0.75)
-        ax.plot(t, np.abs(e["data"]), ".", color="0.75", ms=2)
-        ax.plot(t, np.abs(ff_warm[i]), "-", color=c, lw=1.4)
-        ax.plot(t, np.abs(ff_nn[i]), "--", color=c, lw=0.8, alpha=0.7)
+    for i, (ax, e) in enumerate(zip(axes, benchmark)):
+        ax.plot(t, np.abs(e["field_data"]), color="k", lw=1.2)
+        ax.plot(t, np.abs(e["data"]), ".", color="0.75", ms=1.5)
+        ax.plot(t, np.abs(ff_warm[i]), "-", color="tab:red", lw=1.2)
+        ax.plot(t, np.abs(ff_nn[i]), "--", color="tab:green", lw=0.9)
         if ff_sp is not None:
-            ax.plot(t, np.abs(ff_sp[i]), ":", color=c, lw=1.1, alpha=0.85)
-    ax.plot(t, 3 * m.compute_noise_dt(t, n_stacks=n_stacks), "k--", lw=1.2)
-    ax.set_xscale("log"); ax.set_yscale("log")
-    ax.set_xlabel("t (s)"); ax.set_ylabel("|dB/dt| (T/s)")
-    ax.grid(True, alpha=0.3)
-    from matplotlib.lines import Line2D
+            ax.plot(t, np.abs(ff_sp[i]), ":", color="tab:blue", lw=1.0)
+        ax.plot(t, 3 * nd, "k--", lw=0.8)
+        ax.set_xscale("log"); ax.set_yscale("log")
+        ax.set_title(f"{i}: {e['name'][:22]}", fontsize=7)
+        ax.grid(True, alpha=0.3)
+        ax.tick_params(labelsize=6)
+    axes[0].set_ylabel("|dB/dt| (T/s)", fontsize=8)
+    for ax in axes[-ncols:]:
+        ax.set_xlabel("t (s)", fontsize=8)
     handles = [
-        Line2D([], [], color="k", lw=1.1, label="wahre Forward (SimPEG, rauschfrei)"),
-        Line2D([], [], marker=".", ls="", color="0.75", label="beobachtet (verrauscht)"),
-        Line2D([], [], lw=1.4, color="tab:red",
-               label="FF(FFNN warm) - Farbe je Modell"),
-        Line2D([], [], ls="--", lw=0.8, color="tab:green", label="FF(NN one-pass)"),
-        Line2D([], [], color="k", ls="--", lw=1.2, label="3*noise_dt (Floor)"),
+        Line2D([], [], color="k", lw=1.2, label="wahre Forward (rauschfrei)"),
+        Line2D([], [], marker=".", ls="", color="0.75", ms=3,
+               label="beobachtet (verrauscht)"),
+        Line2D([], [], color="tab:red", lw=1.2, label="FF(FFNN warm)"),
+        Line2D([], [], color="tab:green", ls="--", lw=0.9, label="FF(NN one-pass)"),
+        Line2D([], [], color="k", ls="--", lw=0.8, label="3*noise_dt (Floor)"),
     ]
     if ff_sp is not None:
-        handles.insert(4, Line2D([], [], ls=":", lw=1.1, color="tab:blue",
+        handles.insert(4, Line2D([], [], color="tab:blue", ls=":", lw=1.0,
                                   label="FF(SimPEG-Inv)"))
-    ax.legend(handles=handles, fontsize=7)
-    ax.set_title(f"Daten-Fit: wahr vs FFNN/NN/SimPEG "
-                 f"({len(benchmark)} Modelle ueberlagert)")
-    ax = axes[1]
+    fig.legend(handles=handles, loc="lower right", fontsize=8, framealpha=0.9)
+    # letztes belegtes Panel: Misfit-Verlauf aller Modelle
+    ax = axes[n]
     for e in benchmark:
-        ax.plot(e["ffnn_hist"], label=e["name"][:14])
-    ax.set_xlabel("Adam-Iteration"); ax.set_ylabel("Datenmisfit (log10, gewichtet)")
-    ax.set_yscale("log"); ax.grid(True, alpha=0.3); ax.legend(fontsize=7)
-    ax.set_title("FFNN-Schleife: Misfit-Verlauf (Multi-Start-Batch)")
-    fig.tight_layout()
+        ax.plot(e["ffnn_hist"], lw=0.9)
+    ax.set_xlabel("Adam-Iteration", fontsize=8)
+    ax.set_ylabel("Datenmisfit (log10)", fontsize=8)
+    ax.set_yscale("log"); ax.grid(True, alpha=0.3); ax.tick_params(labelsize=6)
+    ax.set_title("FFNN-Misfit-Verlauf", fontsize=7)
+    fig.suptitle(f"Daten-Fit pro Modell ({n} Panels) + FFNN-Misfit, "
+                 f"R={radius_test} m, I={current_test} A", fontsize=10)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
     fig.savefig(out_prefix + "_fit.png", dpi=150)
     fig.savefig(out_prefix + "_fit.pdf")
     print(f"Plots gespeichert: {out_prefix}_models.* / _fit.*")
