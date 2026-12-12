@@ -104,11 +104,22 @@ def run_simpeg(n, seed, max_iter_simpeg=100, force=False):
         except (json.JSONDecodeError, OSError) as e:
             print(f"Cache unleserlich ({e}) -> wird neu berechnet")
         if data is not None and _cache_valid(data, n):
-            print(f"SimPEG-Referenz aus JSON-Cache geladen (KEIN SimPEG-Lauf): "
-                  f"{cache_abs}")
-            print(f"  {len(data['samples'])} Proben im Cache, alle mit "
-                  f"SimPEG-Inversion - neu rechnen mit: --force")
-            return data, times, thicknesses, cfg
+            mt = data.get("meta", {})
+            cur = {"n": n, "seed": seed,
+                   "sigma_range": list(cfg["sigma_range"]),
+                   "radius": (list(cfg["radius"]) if isinstance(cfg["radius"], (tuple, list))
+                              else float(cfg["radius"])),
+                   "current": (list(cfg["current"]) if isinstance(cfg["current"], (tuple, list))
+                               else float(cfg["current"])),
+                   "n_times": cfg["n_times"]}
+            if mt and all(mt.get(k) == v for k, v in cur.items()):
+                print(f"SimPEG-Referenz aus JSON-Cache geladen (KEIN SimPEG-Lauf, "
+                      f"Header OK): {cache_abs}")
+                print(f"  {len(data['samples'])} Proben im Cache, alle mit "
+                      f"SimPEG-Inversion - neu rechnen mit: --force")
+                return data, times, thicknesses, cfg
+            print(f"Cache {cache_abs}: Header passt nicht zu den aktuellen "
+                  f"Parametern -> wird neu gerechnet")
         print(f"Cache vorhanden, aber ungueltig/leer: {cache_abs} "
               f"-> SimPEG wird neu gerechnet")
     elif os.path.exists(cache):
@@ -138,6 +149,12 @@ def run_simpeg(n, seed, max_iter_simpeg=100, force=False):
         "meta": {"n": n, "seed": seed, "max_iter_simpeg": max_iter_simpeg,
                  "times": times.tolist(), "src": src.tolist(), "rx": rx.tolist(),
                  "thicknesses": thicknesses.tolist(),
+                 "sigma_range": list(cfg["sigma_range"]),
+                 "radius": (list(cfg["radius"]) if isinstance(cfg["radius"], (tuple, list))
+                            else float(cfg["radius"])),
+                 "current": (list(cfg["current"]) if isinstance(cfg["current"], (tuple, list))
+                             else float(cfg["current"])),
+                 "n_times": cfg["n_times"],
                  "noise": False},
         "samples": samples,
     }

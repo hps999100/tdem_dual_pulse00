@@ -106,13 +106,25 @@ def main():
         SWEEP["out_dir"],
         f"sweep_data_n{SWEEP['n_samples']}_s{SWEEP['seed']}"
         f"_sig{cfg['sigma_range'][0]:g}-{cfg['sigma_range'][1]:g}.npz")
+    data_ok = False
     if os.path.exists(data_file):
         d = np.load(data_file)
-        models, responses = d["models"], d["responses"]
-        radii = d["radii"] if "radii" in d else None
-        currents = d["currents"] if "currents" in d else None
-        print(f"Datensatz geladen: {data_file} ({len(models)} Proben)")
-    else:
+        meta_old = (json.loads(str(d["meta_json"])) if "meta_json" in d.files
+                    else None)
+        meta_now = {"n_samples": SWEEP["n_samples"], "seed": SWEEP["seed"],
+                    "sigma_range": [float(cfg["sigma_range"][0]),
+                                    float(cfg["sigma_range"][1])]}
+        if meta_old is None or all(meta_old.get(k) == v
+                                   for k, v in meta_now.items()):
+            models, responses = d["models"], d["responses"]
+            radii = d["radii"] if "radii" in d else None
+            currents = d["currents"] if "currents" in d else None
+            print(f"Datensatz geladen (Header OK): {data_file} "
+                  f"({len(models)} Proben)")
+            data_ok = True
+        else:
+            print(f"Sweep-Datensatz {data_file}: Header-Mismatch -> neu generiert")
+    if not data_ok:
         models, responses, radii, currents = m.generate_training_data_1d(
             n_samples=SWEEP["n_samples"], times=times,
             src_location=src_location, rx_location=rx_location,

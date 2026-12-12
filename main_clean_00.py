@@ -477,6 +477,40 @@ def training_cache_name(n_samples, seed, sigma_range):
         f"_sig{sigma_range[0]:g}-{sigma_range[1]:g}.json")
 
 
+def _training_meta(n_samples, seed, sigma_range, radius, current, times,
+                   src_location, rx_location, thicknesses):
+    """Header (meta) eines Trainings-Cache: alle Eingabeparameter, damit beim
+    automatischen Laden geprueft werden kann, ob die Datei zum aktuellen Lauf
+    passt (Mismatch -> neu generieren statt falsch laden)."""
+    def _rng(v):
+        return list(v) if isinstance(v, (tuple, list)) else float(v)
+    return {
+        "n_samples": int(n_samples), "seed": int(seed),
+        "sigma_range": [float(sigma_range[0]), float(sigma_range[1])],
+        "radius": _rng(radius), "current": _rng(current),
+        "n_times": int(len(times)),
+        "src_location": np.asarray(src_location).tolist(),
+        "rx_location": np.asarray(rx_location).tolist(),
+        "thicknesses": np.asarray(thicknesses).tolist(),
+        "created": datetime.now().isoformat(),
+    }
+
+
+def _meta_matches(old, new, keys=("n_samples", "seed", "sigma_range", "radius",
+                                 "current", "n_times")):
+    """True, wenn der Cache-Header `old` zu den aktuellen Parametern `new` passt."""
+    for k in keys:
+        if k not in old:
+            return False
+        a, b = old[k], new[k]
+        if isinstance(b, list):
+            if [float(x) for x in a] != [float(x) for x in b]:
+                return False
+        elif a != b:
+            return False
+    return True
+
+
 def generate_training_data_1d(n_samples, times, src_location, rx_location,
                                thicknesses,
                                sigma_range=(1e-4, 10.0),
@@ -515,14 +549,21 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
     import json
     import os
 
-    # JSON-Cache: vorhandene Daten laden statt neu via SimPEG generieren
+    # JSON-Cache: vorhandene Daten laden statt neu via SimPEG generieren.
+    # Header (meta) wird gegen die aktuellen Eingabeparameter geprueft; bei
+    # Mismatch wird neu generiert statt falsch zu laden.
+    meta_now = _training_meta(n_samples, seed, sigma_range, radius, current,
+                              times, src_location, rx_location, thicknesses)
     if cache_json is not None and os.path.exists(cache_json):
         with open(cache_json, "r", encoding="utf-8") as f:
             d = json.load(f)
-        print(f"Datensatz aus JSON-Cache geladen: {cache_json} "
-              f"({len(d['models'])} Proben)")
-        return (np.array(d["models"]), np.array(d["responses"]),
-                np.array(d["radii"]), np.array(d["currents"]))
+        if _meta_matches(d.get("meta", {}), meta_now):
+            print(f"Datensatz aus JSON-Cache geladen (Header OK): {cache_json} "
+                  f"({len(d['models'])} Proben)")
+            return (np.array(d["models"]), np.array(d["responses"]),
+                    np.array(d["radii"]), np.array(d["currents"]))
+        print(f"Cache {cache_json}: Header passt nicht zu den aktuellen "
+              f"Parametern -> wird neu generiert")
 
     import multiprocessing as mp
 
@@ -593,12 +634,14 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
              radii=all_radii,
              currents=all_currents,
              thicknesses=thicknesses,
-             times=times)
+             times=times,
+             meta_json=np.array(json.dumps(meta_now)))
     print(f"Datensatz gespeichert: {len(all_models)} Proben in {output_file}")
     if cache_json is not None:
         os.makedirs(os.path.dirname(cache_json) or ".", exist_ok=True)
         with open(cache_json, "w", encoding="utf-8") as f:
             json.dump({
+                "meta": meta_now,
                 "models": all_models.tolist(),
                 "responses": all_responses.tolist(),
                 "radii": all_radii.tolist(),
@@ -1346,17 +1389,28 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
     `key` schon ein Ergebnis vorliegt (dann KEIN SimPEG-Lauf); sonst wird
     invertiert und das Ergebnis gespeichert."""
     cache = simpeg_inv_cache_load(cache_file)
+    params = {"radius": float(radius), "current": float(current),
+              "max_iter": int(max_iter), "noise": bool(noise),
+              "noise_dt_present": noise_dt is not None}
     hit = cache.get(key)
-    if hit is not None and hit.get("simpeg_model") is not None:
-        print(f"  SimPEG-Inv aus Cache (kein SimPEG-Lauf): {key}")
+    if (hit is not None and hit.get("simpeg_model") is not None
+            and hit.get("params") == params):
+        print(f"  SimPEG-Inv aus Cache (kein SimPEG-Lauf, Header OK): {key}")
         return np.array(hit["simpeg_model"]), np.array(hit["simpeg_dpred"])
+    if hit is not None:
+        print(f"  SimPEG-Cache-Eintrag {key}: Header/Params abweichend "
+              f"-> wird neu gerechnet")
     model, dpred = invert_simpeg_1d(
         thicknesses, times, observed_data, radius=radius, current=current,
         noise_dt=noise_dt, noise=noise, max_iter=max_iter)
     cache[key] = {
+        "params": params,
         "simpeg_model": None if model is None else model.tolist(),
         "simpeg_dpred": None if dpred is None else dpred.tolist(),
     }
+    cache["_meta"] = {"created": datetime.now().isoformat(),
+                      "hinweis": "SimPEG-Inversions-Cache; jeder Eintrag traegt "
+                                 "'params' (Header) - wird vor dem Laden geprueft"}
     if cache_file:
         os.makedirs(os.path.dirname(cache_file) or ".", exist_ok=True)
         with open(cache_file, "w", encoding="utf-8") as f:
