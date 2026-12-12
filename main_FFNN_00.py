@@ -230,7 +230,10 @@ def ff_forward_torch(m_ln, C):
     rTEf = rTE[:, :, None, C["inv_lambs"]]                 # (B, n_freq, 1, n_b)
     v = (C["C0s"] * rTEf) @ C["j0"] + (C["C1s"] * rTEf) @ C["j1"]
     v = v @ C["W"].T                                       # (B, n_freq, 1)
-    return torch.einsum("tj,bf->bt", C["As"], v[..., 0].real)  # (B, n_times)
+    # (B, n_times) = v_real (B, n_freq) @ As.T (n_freq, n_times)
+    # ACHTUNG: einsum("tj,bf->bt") waere falsch (j != f -> Produkt der Summen);
+    # matmul kontrahiert korrekt ueber die Frequenzachse.
+    return v[..., 0].real @ C["As"].T
 
 
 def validate_forward(C, thicknesses, times, src_location, rx_location,
@@ -274,7 +277,7 @@ def validate_forward(C, thicknesses, times, src_location, rx_location,
             rTEf = rTE[:, :, None, C["inv_lambs"]]
             v = (C["C0s"] * rTEf) @ C["j0"] + (C["C1s"] * rTEf) @ C["j1"]
             v = v @ C["W"].T
-            d_dbg = torch.einsum("tj,bf->bt", C["As"], v[..., 0].real)
+            d_dbg = v[..., 0].real @ C["As"].T
         print(f"  DEBUG rTE absmax={float(rTE.abs().max()):.3e} "
               f"rTEf absmax={float(rTEf.abs().max()):.3e} "
               f"v absmax={float(v.abs().max()):.3e}")
