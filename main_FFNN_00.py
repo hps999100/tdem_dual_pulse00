@@ -117,6 +117,7 @@ DEV_CONFIG = {
     "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,  # Beta-Schedule der Reg
     # (wie SimPEG BetaSchedule: eff. alpha_x startet bei beta0*0.02=1.0 wie
     #  SimPEG und kuehlt auf 0.02 ab -> harte Spruenge in der Spaetphase)
+    "reg_type": "l1",         # "l1" = smooth-L1 (kantenerhaltend) oder "l2"
     "n_check_forward": 5,     # Validierung torch-FF vs SimPEG
     # Benchmark
     "benchmark_noise": True,
@@ -141,6 +142,7 @@ FULL_CONFIG = {
     "n_benchmark_random": 7, "early_stop_patience": 40, "early_stop_tol": 1e-4,
     "ffnn_optimizer": "nadam",
     "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,
+    "reg_type": "l1",
     "n_check_forward": 5,
     "benchmark_noise": True,
     "klassische_inversion": True, "max_iter_simpeg": 150,
@@ -348,7 +350,7 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
                      m0_warm=None, seed=42, m_ref_log10=-2.0,
                      early_stop_patience=40, early_stop_tol=1e-4,
                      optimizer="nadam", beta0=50.0, beta_cooling=0.97,
-                     beta_min=1.0):
+                     beta_min=1.0, reg_type="l1"):
     """ FFNN-Inversion fuer M Sondierungen GLEICHER Geometrie in EINEM GPU-Batch.
 
     datas: (M, n_times) dB/dt. Alle M*n_starts Starts laufen parallel als eine
@@ -417,8 +419,15 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
         res = torch.log10(dpred.abs() + 1e-300) - dobs_rep
         loss_d_all = (w_rep * res ** 2).sum(dim=1) / wsum_rep   # (M*S,)
         loss_d = loss_d_all.mean()
+        dmv = torch.diff(mv, dim=1)
+        if str(reg_type).lower() == "l1":
+            # smooth-L1 (Huber-artig): ~|dmv| fuer grosse Spruenge (kantenerhaltend),
+            # quadratisch fuer kleine (stabil, autograd-faehig)
+            smooth = torch.sqrt(dmv ** 2 + 1e-6)
+        else:
+            smooth = dmv ** 2
         loss_r = beta_t * ((reg_alpha_s * (mv - m_ref) ** 2).mean()
-                           + reg_alpha_x * (torch.diff(mv, dim=1) ** 2).mean())
+                           + reg_alpha_x * smooth.mean())
         loss = loss_d + loss_r
         loss.backward()
         opt.step()
@@ -542,7 +551,8 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   optimizer=cfg.get("ffnn_optimizer", "nadam"),
                   beta0=cfg.get("beta0", 50.0),
                   beta_cooling=cfg.get("beta_cooling", 0.97),
-                  beta_min=cfg.get("beta_min", 1.0))
+                  beta_min=cfg.get("beta_min", 1.0),
+                  reg_type=cfg.get("reg_type", "l1"))
     print(f"  FFNN kalt: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
     r_cold = invert_ffnn_multi(C, datas, times, radius_test, current_test,
                               device, m0_warm=None, **common)
