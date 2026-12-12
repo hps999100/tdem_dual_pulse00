@@ -695,33 +695,49 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
     return out
 
 
-def _draw_model_panel(ax, e, thicknesses, focus=None):
+def _draw_model_panel(ax, e, thicknesses, focus=None, log_depth=False):
     """ Ein Benchmark-Modell als Tiefenprofil-Panel: wahr / NN one-pass /
     FFNN warm (+ p16/p84-Band aus den Multi-Starts) / SimPEG.
-    focus=(top, bottom): Bereich ausserhalb des Fokus-Fensters grau schattieren. """
-    zbot = -(float(np.sum(thicknesses)) + 50.0)  # Profilende wie _model_to_depth_profile
+    focus=(top, bottom): Bereich ausserhalb des Fokus-Fensters grau schattieren.
+    log_depth=True: Tiefenachse logarithmisch (positive Tiefe, 0.5 m oben) -
+    flache Strukturen besser sichtbar. """
+    zbot = -(float(np.sum(thicknesses)) + 50.0)   # Profilende (negativ)
+    zmax = -zbot                                   # Profilende positiv
+    z_top_log = 0.5                                 # obere Grenze der log-Achse
+
+    def prof(sig):
+        z, s = m._model_to_depth_profile(np.array(sig), thicknesses)
+        return (-z if log_depth else z), s
+
     if focus is not None and focus[1] < 1e8:
-        ax.axhspan(-focus[0], 0.0, color="grey", alpha=0.15)
-        ax.axhspan(-focus[1], zbot, color="grey", alpha=0.15)
-    z, s = m._model_to_depth_profile(np.array(e["true_model"]), thicknesses)
+        if log_depth:
+            ax.axhspan(z_top_log, focus[0], color="grey", alpha=0.15)
+            ax.axhspan(focus[1], zmax, color="grey", alpha=0.15)
+        else:
+            ax.axhspan(-focus[0], 0.0, color="grey", alpha=0.15)
+            ax.axhspan(-focus[1], zbot, color="grey", alpha=0.15)
+    z, s = prof(e["true_model"])
     ax.plot(s, z, "k-", lw=2.5, label="wahr")
-    z, s = m._model_to_depth_profile(np.array(e["nn_model"]), thicknesses)
+    z, s = prof(e["nn_model"])
     ax.plot(s, z, "g--", lw=1.5, label="NN one-pass")
-    z, s = m._model_to_depth_profile(np.array(e["ffnn_warm_model"]), thicknesses)
+    z, s = prof(e["ffnn_warm_model"])
     ax.plot(s, z, "r--", lw=1.5, label="FFNN warm")
-    z, slo = m._model_to_depth_profile(np.array(e["ffnn_warm_p16"]), thicknesses)
-    z, shi = m._model_to_depth_profile(np.array(e["ffnn_warm_p84"]), thicknesses)
+    z, slo = prof(e["ffnn_warm_p16"])
+    z, shi = prof(e["ffnn_warm_p84"])
     ax.fill_betweenx(z, slo, shi, color="r", alpha=0.2, label="FFNN p16-p84")
     if "simpeg_model" in e:
-        z, s = m._model_to_depth_profile(np.array(e["simpeg_model"]),
-                                         thicknesses)
+        z, s = prof(e["simpeg_model"])
         ax.plot(s, z, "b:", lw=1.5, label="SimPEG")
     ax.set_xscale("log")
-    # KEIN invert_yaxis mehr: z ist negativ (Tiefe nach unten) -> ohne invert
-    # steht 0 m oben und die Tiefe waechst nach unten (Standard-Tiefenprofil)
-    # Achse auf die reale Modelltiefe begrenzen (sonst zieht die graue Schattierung
-    # frueher bis -1e4 die y-Achse auf 10 km, obwohl das Modell nur ~258 m tief ist)
-    ax.set_ylim(zbot * 1.03, 5.0)
+    if log_depth:
+        # positive Tiefe auf log-Skala; set_ylim(unten > oben) invertiert die
+        # Achse -> kleine Tiefe (0.5 m) oben, grosse unten
+        ax.set_yscale("log")
+        ax.set_ylim(zmax * 1.03, z_top_log)
+    else:
+        # z negativ, KEIN invert_yaxis -> 0 m oben, Tiefe waechst nach unten.
+        # Achse auf reale Modelltiefe begrenzen (sonst 10-km-Bereich leer)
+        ax.set_ylim(zbot * 1.03, 5.0)
     ax.set_xlabel("sigma (S/m)")
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=7)
@@ -731,38 +747,30 @@ def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
                    device, out_prefix, n_stacks=1024, focus=None):
     import matplotlib.pyplot as plt
     n = len(benchmark)
-    # Grid ueber alle Modelle (z. B. 10 = 2x5)
+    # Zwei Summaries ueber alle Modelle: linear-Tiefe + log-Tiefe
+    # (flache Strukturen besser sichtbar) - KEINE Einzeldiagramme mehr
     ncols = min(5, n)
     nrows = int(np.ceil(n / ncols))
-    fig, axes = plt.subplots(nrows, ncols,
-                             figsize=(4.4 * ncols, 5.2 * nrows), sharey=True)
-    axes = np.atleast_1d(axes).ravel()
-    for ax in axes[n:]:
-        ax.axis("off")
-    for i, (ax, e) in enumerate(zip(axes, benchmark)):
-        _draw_model_panel(ax, e, thicknesses, focus)
-        ax.set_title(f"{i}: {e['name'][:26]}", fontsize=8)
-    axes[0].set_ylabel("Tiefe (m)")
-    fig.suptitle(f"FFNN-Benchmark ({n} Modelle, R={radius_test} m, "
-                 f"I={current_test} A, "
-                 f"{benchmark[0]['n_usable_channels']}/{len(times)} Kanaele nutzbar)")
-    fig.tight_layout()
-    fig.savefig(out_prefix + "_models.png", dpi=150)
-    fig.savefig(out_prefix + "_models.pdf")
-    # fig NICHT schliessen: Spyder (inline) zeigt offene Figuren nach dem Lauf an
-    # zusaetzlich EIN Diagramm pro Modell
-    for i, e in enumerate(benchmark):
-        fig1, ax1 = plt.subplots(figsize=(5, 6))
-        _draw_model_panel(ax1, e, thicknesses, focus)
-        ax1.set_title(f"{i}: {e['name']}  (FFNN warm Faktor "
-                      f"{e['ffnn_warm_factor']:.2f}, NN {e['nn_factor']:.2f}"
-                      + (f", SimPEG {e['simpeg_factor']:.2f}"
-                         if "simpeg_factor" in e else "") + ")", fontsize=8)
-        ax1.set_ylabel("Tiefe (m)")
-        fig1.tight_layout()
-        fig1.savefig(f"{out_prefix}_model{i:02d}.png", dpi=150)
-    print(f"Modell-Diagramme: {out_prefix}_models.png + "
-          f"{out_prefix}_model00..{n-1:02d}.png ({n} Stueck)")
+    for log_depth, suffix in ((False, "_models"), (True, "_models_logdepth")):
+        fig, axes = plt.subplots(nrows, ncols,
+                                 figsize=(4.4 * ncols, 5.2 * nrows), sharey=True)
+        axes = np.atleast_1d(axes).ravel()
+        for ax in axes[n:]:
+            ax.axis("off")
+        for i, (ax, e) in enumerate(zip(axes, benchmark)):
+            _draw_model_panel(ax, e, thicknesses, focus, log_depth=log_depth)
+            ax.set_title(f"{i}: {e['name'][:26]}", fontsize=8)
+        axes[0].set_ylabel("Tiefe (m)" + (" log" if log_depth else ""))
+        fig.suptitle(f"FFNN-Benchmark ({n} Modelle, R={radius_test} m, "
+                     f"I={current_test} A, "
+                     f"{benchmark[0]['n_usable_channels']}/{len(times)} Kanaele "
+                     f"nutzbar)" + (" - log-Tiefe" if log_depth else ""))
+        fig.tight_layout()
+        fig.savefig(out_prefix + suffix + ".png", dpi=150)
+        fig.savefig(out_prefix + suffix + ".pdf")
+        # fig NICHT schliessen: Spyder (inline) zeigt offene Figuren nach dem Lauf an
+    print(f"Modell-Diagramme: {out_prefix}_models.(png/pdf) + "
+          f"{out_prefix}_models_logdepth.(png/pdf) (log-Tiefe)")
 
     # Daten-Fit + FFNN-Losskurve
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
