@@ -118,6 +118,8 @@ DEV_CONFIG = {
     # (wie SimPEG BetaSchedule: eff. alpha_x startet bei beta0*0.02=1.0 wie
     #  SimPEG und kuehlt auf 0.02 ab -> harte Spruenge in der Spaetphase)
     "reg_type": "l1",         # "l1" = smooth-L1 (kantenerhaltend) oder "l2"
+    "warm_frac": 0.5,         # Anteil der Jitter-Starts um den Warm-Start (0 = kalt)
+    "warm_jitter": 0.3,       # Jitter in dex (log10 sigma) um den Warm-Start
     "n_check_forward": 5,     # Validierung torch-FF vs SimPEG
     # Benchmark
     "benchmark_noise": True,
@@ -143,6 +145,7 @@ FULL_CONFIG = {
     "ffnn_optimizer": "nadam",
     "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,
     "reg_type": "l1",
+    "warm_frac": 0.5, "warm_jitter": 0.3,
     "n_check_forward": 5,
     "benchmark_noise": True,
     "klassische_inversion": True, "max_iter_simpeg": 150,
@@ -350,7 +353,8 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
                      m0_warm=None, seed=42, m_ref_log10=-2.0,
                      early_stop_patience=40, early_stop_tol=1e-4,
                      optimizer="nadam", beta0=50.0, beta_cooling=0.97,
-                     beta_min=1.0, reg_type="l1"):
+                     beta_min=1.0, reg_type="l1",
+                     warm_frac=0.5, warm_jitter=0.3):
     """ FFNN-Inversion fuer M Sondierungen GLEICHER Geometrie in EINEM GPU-Batch.
 
     datas: (M, n_times) dB/dt. Alle M*n_starts Starts laufen parallel als eine
@@ -390,12 +394,14 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
     if m0_warm is not None:
         m0_all = np.clip(np.log10(np.atleast_2d(
             np.asarray(m0_warm, dtype=np.float64))), lo, hi)       # (M, n_layer)
-        n_jit = max(1, S // 2)
+        # Start 0 = warm exakt; warm_frac der Starts = warm + Jitter (warm_jitter
+        # dex); Rest rein zufaellig -> warm_frac=0 entspricht kaltem Start
+        n_jit = max(1, int(round(S * warm_frac)))
         for i in range(M):
             init[i * S] = m0_all[i]
             init[i * S + 1: i * S + n_jit] = np.clip(
                 m0_all[i][None, :]
-                + rng.normal(0.0, 0.3, (n_jit - 1, n_layer)), lo, hi)
+                + rng.normal(0.0, warm_jitter, (n_jit - 1, n_layer)), lo, hi)
     mv = torch.tensor(init, dtype=torch.float64, device=device,
                       requires_grad=True)
 
@@ -552,7 +558,9 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   beta0=cfg.get("beta0", 50.0),
                   beta_cooling=cfg.get("beta_cooling", 0.97),
                   beta_min=cfg.get("beta_min", 1.0),
-                  reg_type=cfg.get("reg_type", "l1"))
+                  reg_type=cfg.get("reg_type", "l1"),
+                  warm_frac=cfg.get("warm_frac", 0.5),
+                  warm_jitter=cfg.get("warm_jitter", 0.3))
     print(f"  FFNN kalt: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
     r_cold = invert_ffnn_multi(C, datas, times, radius_test, current_test,
                               device, m0_warm=None, **common)
