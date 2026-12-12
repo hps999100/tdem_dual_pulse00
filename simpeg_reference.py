@@ -40,7 +40,7 @@ print(f"main_clean_00 geladen von: {m.__file__}")
 def build_inputs(n, seed, cfg):
     """Gleiche Eingaben wie das Training: Modelle/radius/current aus dem
     Trainings-JSON-Cache (erste n Proben), sonst neu generiert mit seed."""
-    times = np.logspace(-5, np.log10(0.02), cfg["n_times"])
+    times = np.logspace(-5, np.log10(cfg["t_max_s"]), cfg["n_times"])
     src_location = np.array([0.0, 0.0, 0.5])
     rx_location = np.array([0.0, 0.0, 0.5])
     thicknesses = m.make_fixed_layer_mesh(

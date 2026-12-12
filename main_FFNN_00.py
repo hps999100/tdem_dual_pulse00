@@ -90,8 +90,8 @@ DEV_MODE = True   # True = DEV_CONFIG (Schnelltest), False = FULL_CONFIG
 
 DEV_CONFIG = {
     # Phase 0/1: Raster + Trainingsdaten (Cache aus main_clean_00 wird wiederverwendet)
-    "z_multiplier": 1.5, "first_layer": 1.0, "z_max": 258.0, "n_layer": 13,
-    "n_times": 25,
+    "z_multiplier": 1.25, "first_layer": 1.0, "z_max": 680.0, "n_layer": 24,
+    "n_times": 40, "t_max_s": 0.05,
     "n_samples": 500, "seed": 42, "split": (0.6, 0.2, 0.2),
     "sigma_range": (1e-4, 10.0),
     "frac_realistic_train": 0.65,  # unbasiert-realistische Modelle (Trend 50/50)
@@ -139,8 +139,8 @@ DEV_CONFIG = {
 }
 
 FULL_CONFIG = {
-    "z_multiplier": 1.5, "first_layer": 1.0, "z_max": 258.0, "n_layer": 13,
-    "n_times": 25,
+    "z_multiplier": 1.25, "first_layer": 1.0, "z_max": 680.0, "n_layer": 24,
+    "n_times": 40, "t_max_s": 0.05,
     "n_samples": 500000, "seed": 42, "split": (0.6, 0.2, 0.2),
     "sigma_range": (1e-4, 10.0),
     "frac_realistic_train": 0.65,  # unbasiert-realistische Modelle (Trend 50/50)
@@ -904,7 +904,7 @@ def main():
     print("=" * 60)
 
     n_layer = cfg["n_layer"]
-    times = np.logspace(-5, np.log10(0.02), cfg["n_times"])
+    times = np.logspace(-5, np.log10(cfg["t_max_s"]), cfg["n_times"])
     src_location = np.array([0.0, 0.0, 0.5])
     rx_location = np.array([0.0, 0.0, 0.5])
     thicknesses = m.make_fixed_layer_mesh(

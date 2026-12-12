@@ -64,7 +64,7 @@ def main():
 
     cfg = dict(m.DEV_CONFIG)
     n_times = args.n_times or cfg["n_times"]
-    times = np.logspace(-5, np.log10(0.02), n_times)
+    times = np.logspace(-5, np.log10(cfg["t_max_s"]), n_times)
     src_location = np.array([0.0, 0.0, 0.5])
     rx_location = np.array([0.0, 0.0, 0.5])
     thicknesses = m.make_fixed_layer_mesh(

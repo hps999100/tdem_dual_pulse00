@@ -163,17 +163,18 @@ MU_0 = 4.0e-7 * np.pi              # magnetische Feldkonstante
 # Anlagenkonfiguration: radius/current als BEREICH (min, max) -> das
 # Surrogate wird konditioniert trainiert (je Probe log-uniform gezogen)
 # und ist fuer alle Werte im Bereich einsetzbar. Skalar = fix (klassisch).
-#   Zeiten 1e-5 bis 20e-3 s
+#   Zeiten 1e-5 bis 50e-3 s (t_max_s)
 DEV_CONFIG = {
     # Phase 0: Schichtraster (fix)
-    "z_multiplier": 1.5,                     # Dicken-Wachstumsfaktor
+    "z_multiplier": 1.25,                    # Dicken-Wachstumsfaktor
     "first_layer": 1.0,                      # Dicke 1. Schicht (m)
-    "z_max": 258.0,                          # max. Tiefe (m) -> 12 Schichten
-    "n_layer": 13,                           # 12 Rasterschichten + Halbraum
+    "z_max": 680.0,                          # max. Tiefe (m) -> 23 Schichten
+    "n_layer": 24,                           # 23 Rasterschichten + Halbraum
 
     # Phase 1: Datengenerierung
     "n_samples": 500,                        # Trainingsproben (DEV: klein fuer schnelles Testen)
-    "n_times": 25,                           # Zeitkanaele 1e-5 bis 20e-3 s
+    "n_times": 40,                           # Zeitkanaele 1e-5 bis 50e-3 s
+    "t_max_s": 0.05,                         # letzte Zeitkanal (s)
     "sigma_range": (1e-4, 10.0),             # Leitfaehigkeit S/m (log-uniform; 1e-4 kommt in der Natur vor)
     "frac_realistic_train": 0.65,         # unbasiert-realistische Modelle (Trend 50/50)
     "frac_anomaly_train": 0.05,           # starke Anomalien (Floez-artig); Rest = Zufall (30 %)
@@ -238,14 +239,15 @@ DEV_CONFIG = {
 # --- Parameter fuer FULL_MODE (Produktionslauf) ------------------------------
 FULL_CONFIG = {
     # Phase 0: Schichtraster (fix)
-    "z_multiplier": 1.5,
+    "z_multiplier": 1.25,
     "first_layer": 1.0,
-    "z_max": 258.0,
-    "n_layer": 13,
+    "z_max": 680.0,
+    "n_layer": 24,
 
     # Phase 1: Datengenerierung
     "n_samples": 500000,                   # 500k: bessere Tail-Abdeckung
-    "n_times": 25,
+    "n_times": 40,
+    "t_max_s": 0.05,
     "sigma_range": (1e-4, 10.0),
     "frac_realistic_train": 0.65,         # unbasiert-realistische Modelle
     "frac_anomaly_train": 0.05,           # starke Anomalien; Rest = Zufall (30 %)
@@ -301,17 +303,16 @@ CONFIG = DEV_CONFIG if DEV_MODE else FULL_CONFIG
 # Ausfuehrbar auf: RTX 4070 Mobile (lokal)
 # =============================================================================
 
-def make_fixed_layer_mesh(z_multiplier=1.5, first_layer=1.0, z_max=258.0):
+def make_fixed_layer_mesh(z_multiplier=1.25, first_layer=1.0, z_max=680.0):
     """Erzeugt ein festes Schichtraster fuer die Inversion (Standard bei TDEM).
 
     Schichtdicken wachsen geometrisch: 1. Schicht first_layer dick,
     jede weitere z_multiplier mal so dick wie die vorige.
-    Die 12. Schicht ist endlich; darunter folgt der Halbraum (13. Parameter).
+    Die letzte Schicht ist endlich; darunter folgt der Halbraum (n_layer Parameter).
 
-    Bei z_multiplier=1.5, first_layer=1.0, z_max=258:
-        Grenzen [m]: 1.0, 2.5, 4.75, 8.13, 13.19, 20.78, 32.17, 49.26,
-                    74.89, 113.34, 171.01, 257.51
-        -> 12 endliche Schichten + Halbraum = 13 Leitfaehigkeiten
+    Bei z_multiplier=1.25, first_layer=1.0, z_max=680:
+        -> 23 endliche Schichten + Halbraum = 24 Leitfaehigkeiten
+        (Rastertiefe 673.6 m; Zelle bei ~60 m nur ca. 14.6 m dick)
 
     Rueckgabe:
         thicknesses: Array der 12 endlichen Schichtdicken
@@ -618,6 +619,7 @@ def _training_meta(n_samples, seed, sigma_range, radius, current, times,
         "model_gen": 3,               # v3: zusaetzliche Klasse starke Anomalien (frac_anomaly)
         "radius": _rng(radius), "current": _rng(current),
         "n_times": int(len(times)),
+        "t_max_s": float(np.asarray(times)[-1]),
         "src_location": np.asarray(src_location).tolist(),
         "rx_location": np.asarray(rx_location).tolist(),
         "thicknesses": np.asarray(thicknesses).tolist(),
@@ -627,7 +629,7 @@ def _training_meta(n_samples, seed, sigma_range, radius, current, times,
 
 def _meta_matches(old, new, keys=("n_samples", "seed", "sigma_range", "radius",
                                  "current", "n_times", "frac_realistic",
-                                 "frac_anomaly", "model_gen")):
+                                 "frac_anomaly", "model_gen", "t_max_s")):
     """True, wenn der Cache-Header `old` zu den aktuellen Parametern `new` passt."""
     for k in keys:
         if k not in old:
@@ -1657,7 +1659,9 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
               "max_iter": int(max_iter), "noise": bool(noise),
               "noise_dt_present": noise_dt is not None,
               "dead_time": float(dead_time),
-              "noise_floor_k": float(noise_floor_k)}
+              "noise_floor_k": float(noise_floor_k),
+              "n_times": int(len(times)),
+              "t_max_s": float(np.asarray(times)[-1])}
     hit = cache.get(key)
     if (hit is not None and hit.get("simpeg_model") is not None
             and hit.get("params") == params):
@@ -2037,7 +2041,7 @@ def run_pipeline(device="cuda"):
     # --- Gemeinsame Parameter aus CONFIG ---
     n_layer = cfg["n_layer"]
     # Zeiten bis 20 ms
-    times = np.logspace(-5, np.log10(0.02), cfg["n_times"])
+    times = np.logspace(-5, np.log10(cfg["t_max_s"]), cfg["n_times"])
     src_location = np.array([0.0, 0.0, 0.5])
     rx_location = np.array([0.0, 0.0, 0.5])
 

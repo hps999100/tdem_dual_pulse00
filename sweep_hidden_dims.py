@@ -98,7 +98,7 @@ def main():
     os.makedirs(SWEEP["out_dir"], exist_ok=True)
     cfg = dict(m.DEV_CONFIG)
 
-    times = np.logspace(-5, np.log10(0.02), cfg["n_times"])
+    times = np.logspace(-5, np.log10(cfg["t_max_s"]), cfg["n_times"])
     src_location = np.array([0.0, 0.0, 0.5])
     rx_location = np.array([0.0, 0.0, 0.5])
     thicknesses = m.make_fixed_layer_mesh(
@@ -117,7 +117,9 @@ def main():
                     else None)
         meta_now = {"n_samples": SWEEP["n_samples"], "seed": SWEEP["seed"],
                     "sigma_range": [float(cfg["sigma_range"][0]),
-                                    float(cfg["sigma_range"][1])]}
+                                    float(cfg["sigma_range"][1])],
+                    "n_layer": n_layer, "n_times": len(times),
+                    "t_max_s": float(times[-1])}
         if meta_old is None or all(meta_old.get(k) == v
                                    for k, v in meta_now.items()):
             models, responses = d["models"], d["responses"]
