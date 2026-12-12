@@ -34,6 +34,13 @@
 #    pro Trainingsprobe werden die Kanaele t < turnoff_exclusion_time(R_i, I_i)
 #    in _build_inv_features maskiert (auf 0 gesetzt, normalisierter Raum) -
 #    Training und Inferenz (invert_direct) sehen dieselbe Maske.
+# 7. Dual-Domain-Loss im FFNN (Deep-TEMNet, Remote Sens. 17:264 2025;
+#    GJI 246(3) 2025): loss_d = MSE(log10|dB/dt|) + lambda*MSE(linear) -
+#    balanciert schwache Spaetkanaele. Config-Switch loss_domain log/dual.
+# 8. Realistische fehlende Gates im Training (Kirkby & Miller, GJI 247(1)
+#    2026, ggag344): zusaetzlich zur Totzeit-Maske zufaellige Kanaele (auch
+#    gebuendelt am Ende = Rauschdecke) maskieren -> Netz lernt Umgang mit
+#    unvollstaendigen Feldkurven.
 # =============================================================================
 # =============================================================================
 # REFERENZEN (ML/NN-Inversion & Surrogate fuer TDEM/AEM):
@@ -53,6 +60,13 @@
 #   RMS-Loss besser als MSE (weniger Oberflaechen-Oszillationen) -> TODO 4/5
 # - arXiv:2503.01221: bootstrapped AEM-NN-Inversion mit Netz fuer variable
 #   Akquisitionsparameter (vgl. unsere log10(R)/log10(I)-Konditionierung)
+# - Qu et al. 2025, Remote Sens. 17:264 (Deep-TEMNet): Dual-Domain-Loss
+#   (log+linear) ueber 7 Groessenordnungen dB/dt -> TODO 7
+# - Sensors 26:5099 2026 (GGIE): geschlossener Loop GN-Inversion + U-Net,
+#   Datenmisfit -71.7 % vs PINN -> Aequivalent: Warm-Start + FFNN-Schleife
+# - Shi et al. 2024, GJI 239(1):173 (ggae253): CNN-BiLSTM-Inversion schlaegt
+#   Occam bei Schichtdicke/-widerstand
+# - JGE 23(4) 2025 (gxag038): Multi-Scale-CNN + Transformer fuer 1D-TEM
 # =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
@@ -161,6 +175,7 @@ DEV_CONFIG = {
     "n_samples": 500,                        # Trainingsproben (DEV: klein fuer schnelles Testen)
     "n_times": 25,                           # Zeitkanaele 1e-5 bis 20e-3 s
     "sigma_range": (1e-4, 10.0),             # Leitfaehigkeit S/m (log-uniform; 1e-4 kommt in der Natur vor)
+    "frac_realistic_train": 0.6,          # Anteil glatter realistischer Modelle im Training (Rest Zufall)
     "n_workers": None,                       # CPU-Kerne (None = automatisch)
     # Reproduzierbarkeit + Data Partitioning:
     "seed": 42,                              # Seed fuer Datengenerierung
@@ -231,6 +246,7 @@ FULL_CONFIG = {
     "n_samples": 500000,                   # 500k: bessere Tail-Abdeckung
     "n_times": 25,
     "sigma_range": (1e-4, 10.0),
+    "frac_realistic_train": 0.6,          # Anteil realistischer Modelle im Training
     "n_workers": None,
     "seed": 42,                              # Seed Datengenerierung + Split
     "split": (0.6, 0.2, 0.2),                # Learning / Validation / Testing
@@ -325,6 +341,28 @@ def generate_random_1d_model(n_layer,
         np.log10(sigma_range[0]), np.log10(sigma_range[1]), n_layer
     )
     return sigma_model
+
+
+def make_realistic_model(thicknesses, seed=None, sigma_range=(1e-4, 10.0)):
+    """Realistischer Untergrund (wenige/keine harten Spruenge): glatter
+    log10-sigma-Trend ueber die Tiefe + kleine glatte Schwankungen (~0.3 dex)
+    + 0-2 duenne Anomalien (Floez-artig) ab ~8 m Tiefe.
+    Rueckgabe: (n_layer,) inkl. Halbraum, geclippt auf sigma_range."""
+    rng = np.random.default_rng(seed)
+    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
+    zc = 0.5 * (zb[:-1] + zb[1:])                    # Schichtmitten (n_layer-1)
+    zc = np.append(zc, zb[-1] + thicknesses[-1])     # + Halbraum -> n_layer
+    s_top = 10 ** rng.uniform(-3.0, -1.0)
+    s_bot = 10 ** rng.uniform(-2.0, 0.5)
+    log_s = np.log10(s_top) + (np.log10(s_bot) - np.log10(s_top)) * zc / zc[-1]
+    smooth = np.cumsum(rng.normal(0.0, 0.15, len(zc)))
+    smooth -= np.linspace(smooth[0], smooth[-1], len(zc))
+    log_s = log_s + np.clip(smooth, -0.5, 0.5)
+    n_an = int(rng.integers(0, 3))                   # 0-2 duenne Anomalien
+    for _ in range(n_an):
+        k = int(rng.integers(3, len(zc) - 1))
+        log_s[k] += rng.uniform(0.5, 1.5)           # +0.5..1.5 dex lokal
+    return np.clip(10 ** log_s, sigma_range[0], sigma_range[1])
 
 
 def loop_inductance(radius_m, wire_radius_m=LOOP_WIRE_RADIUS_M,
@@ -467,8 +505,9 @@ def _forward_worker(args):
     Wird von multiprocessing.Pool aufgerufen; alle noetigen Parameter
     kommen ueber args (Global _WORKER_ARGS wird von jedem Worker gesetzt).
 
-    Trainingsmodelle: NUR zufaelliger Untergrund - alle Schichten
-    unabhaengig log-uniform aus sigma_range (generate_random_1d_model).
+    Trainingsmodelle: mit Wahrscheinlichkeit frac_realistic ein
+    realistisches Modell (make_realistic_model), sonst rein zufaellig
+    log-uniform je Schicht (generate_random_1d_model).
 
     radius/current: wenn als Bereich (min, max) gegeben, wird JE PROBE
     ein Radius/Strom log-uniform gezogen (parametrisiertes Surrogate);
@@ -480,7 +519,8 @@ def _forward_worker(args):
     if _WORKER_ARGS is None:
         raise RuntimeError("Worker-Argumente nicht initialisiert")
     (thicknesses, times, src_location, rx_location,
-     sigma_range, radius_arg, current_arg, n_layer, block_size) = _WORKER_ARGS
+     sigma_range, radius_arg, current_arg, n_layer, block_size,
+     frac_realistic) = _WORKER_ARGS
 
     def _draw(param, rng):
         """Skalar -> fix; Tupel -> log-uniform aus dem Bereich."""
@@ -497,7 +537,12 @@ def _forward_worker(args):
     radii_block = []
     currents_block = []
     for _ in range(block_size):
-        sigma_model = generate_random_1d_model(n_layer, sigma_range)
+        if frac_realistic > 0.0 and rng.uniform() < frac_realistic:
+            sigma_model = make_realistic_model(
+                thicknesses, seed=int(rng.integers(1 << 31)),
+                sigma_range=sigma_range)
+        else:
+            sigma_model = generate_random_1d_model(n_layer, sigma_range)
         radius = _draw(radius_arg, rng)
         current = _draw(current_arg, rng)
         try:
@@ -533,7 +578,7 @@ def training_cache_name(n_samples, seed, sigma_range):
 
 
 def _training_meta(n_samples, seed, sigma_range, radius, current, times,
-                   src_location, rx_location, thicknesses):
+                   src_location, rx_location, thicknesses, frac_realistic=0.0):
     """Header (meta) eines Trainings-Cache: alle Eingabeparameter, damit beim
     automatischen Laden geprueft werden kann, ob die Datei zum aktuellen Lauf
     passt (Mismatch -> neu generieren statt falsch laden)."""
@@ -542,6 +587,7 @@ def _training_meta(n_samples, seed, sigma_range, radius, current, times,
     return {
         "n_samples": int(n_samples), "seed": int(seed),
         "sigma_range": [float(sigma_range[0]), float(sigma_range[1])],
+        "frac_realistic": float(frac_realistic),
         "radius": _rng(radius), "current": _rng(current),
         "n_times": int(len(times)),
         "src_location": np.asarray(src_location).tolist(),
@@ -552,7 +598,7 @@ def _training_meta(n_samples, seed, sigma_range, radius, current, times,
 
 
 def _meta_matches(old, new, keys=("n_samples", "seed", "sigma_range", "radius",
-                                 "current", "n_times")):
+                                 "current", "n_times", "frac_realistic")):
     """True, wenn der Cache-Header `old` zu den aktuellen Parametern `new` passt."""
     for k in keys:
         if k not in old:
@@ -572,11 +618,12 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
                                radius=20.0, current=5.0,
                                n_workers=None, seed=42,
                                output_file="tdem_1d_training_data.npz",
-                               cache_json=None):
+                               cache_json=None, frac_realistic=0.0):
     """Generiert einen 1D-Trainingsdatensatz auf festem Raster (multi-core).
 
-    Trainingsmodelle: NUR zufaelliger Untergrund - jede Schicht unabhaengig
-    log-uniform aus sigma_range (z. B. 1e-4 bis 10 S/m).
+    Trainingsmodelle: Anteil frac_realistic als 'realistische' Modelle
+    (glatter Trend + wenige Anomalien, make_realistic_model), Rest rein
+    zufaellig log-uniform je Schicht aus sigma_range.
 
     Parameter:
         n_samples: Anzahl der Proben
@@ -608,7 +655,8 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
     # Header (meta) wird gegen die aktuellen Eingabeparameter geprueft; bei
     # Mismatch wird neu generiert statt falsch zu laden.
     meta_now = _training_meta(n_samples, seed, sigma_range, radius, current,
-                              times, src_location, rx_location, thicknesses)
+                              times, src_location, rx_location, thicknesses,
+                              frac_realistic=frac_realistic)
     if cache_json is not None and os.path.exists(cache_json):
         with open(cache_json, "r", encoding="utf-8") as f:
             d = json.load(f)
@@ -646,13 +694,15 @@ def generate_training_data_1d(n_samples, times, src_location, rx_location,
     actual_blocks = int(np.ceil(n_samples / block_size))
 
     worker_args = (thicknesses, times, src_location, rx_location,
-                   sigma_range, radius, current, n_layer, block_size)
+                   sigma_range, radius, current, n_layer, block_size,
+                   frac_realistic)
 
     seeds = np.random.SeedSequence(seed).spawn(actual_blocks)
     block_args = [(i, int(s.generate_state(1)[0])) for i, s in enumerate(seeds)]
 
-    print(f"Datengenerierung: {n_samples} Proben (nur zufaelliger Untergrund "
-          f"{sigma_range[0]}-{sigma_range[1]} S/m, seed={seed}) auf "
+    print(f"Datengenerierung: {n_samples} Proben ({1-frac_realistic:.0%} Zufall / "
+          f"{frac_realistic:.0%} realistisch, {sigma_range[0]}-{sigma_range[1]} S/m, "
+          f"seed={seed}) auf "
           f"{n_workers} Worker-Prozessen ({actual_blocks} Bloecke)")
 
     if n_workers <= 1:
@@ -1987,6 +2037,7 @@ def run_pipeline(device="cuda"):
         output_file=data_file,
         cache_json=training_cache_name(cfg["n_samples"], cfg.get("seed", 42),
                                        cfg["sigma_range"]),
+        frac_realistic=cfg.get("frac_realistic_train", 0.0),
     )
     print(f"Phase 1 abgeschlossen ({time.time() - t0:.1f}s)")
 

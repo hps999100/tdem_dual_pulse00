@@ -50,7 +50,7 @@ import inspect
 # (alte Kopie aus einem anderen Ordner -> klare Fehlermeldung statt TypeError)
 _NEED = {
     "run_1d_tdem_forward": (),
-    "generate_training_data_1d": (),
+    "generate_training_data_1d": ("frac_realistic",),
     "train_inversion_mlp": ("train_noise", "n_stacks_train", "noise_floor_k"),
     "invert_direct": ("n_stacks", "noise_floor_k"),
     "compute_noise_dt": (),
@@ -65,6 +65,7 @@ _NEED = {
     "_model_to_depth_profile": (),
     "make_run_dir": (),
     "generate_random_1d_model": (),
+    "make_realistic_model": (),
 }
 for _fn, _kwargs in _NEED.items():
     if not hasattr(m, _fn):
@@ -93,6 +94,7 @@ DEV_CONFIG = {
     "n_times": 25,
     "n_samples": 500, "seed": 42, "split": (0.6, 0.2, 0.2),
     "sigma_range": (1e-4, 10.0),
+    "frac_realistic_train": 0.6,   # Anteil glatter realistischer Modelle im Training (Rest Zufall)
     "radius": (10.0, 100.0), "current": (1.0, 20.0), "n_workers": None,
     "radius_test": 50.0, "current_test": 5.0,
     "test_geometries": [(50.0, 5.0)],   # Benchmark-Geometrien (R, I); DEV: nur 50 m / 5 A
@@ -138,6 +140,7 @@ FULL_CONFIG = {
     "n_times": 25,
     "n_samples": 500000, "seed": 42, "split": (0.6, 0.2, 0.2),
     "sigma_range": (1e-4, 10.0),
+    "frac_realistic_train": 0.6,   # Anteil glatter realistischer Modelle im Training (Rest Zufall)
     "radius": (10.0, 100.0), "current": (1.0, 20.0), "n_workers": None,
     "radius_test": 20.0, "current_test": 5.0,
     "test_geometries": [(20.0, 5.0), (50.0, 5.0)],   # FULL: 20 m UND 50 m, jeweils I=5 A (DEV-vergleichbar)
@@ -531,26 +534,8 @@ def _med_factor_window(sol, ref, thicknesses, top, bottom):
         np.abs(np.log10(sol[in_win]) - np.log10(ref[in_win]))))
 
 
-def make_realistic_model(thicknesses, seed=None):
-    """ Realistischer Untergrund (wenige/keine harten Spruenge): glatter
-    log10-sigma-Trend ueber die Tiefe + kleine glatte Schwankungen (~0.3 dex)
-    + 0-2 duenne Anomalien (Floez-artig) im Bereich 30-120 m. """
-    rng = np.random.default_rng(seed)
-    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
-    zc = 0.5 * (zb[:-1] + zb[1:])                    # 12 Schichtmitten
-    zc = np.append(zc, zb[-1] + thicknesses[-1])     # + Halbraum -> 13 Werte
-    s_top = 10 ** rng.uniform(-3.0, -1.0)
-    s_bot = 10 ** rng.uniform(-2.0, 0.5)
-    log_s = np.log10(s_top) + (np.log10(s_bot) - np.log10(s_top)) * zc / zc[-1]
-    # glatte, korrelierte Schwankung (kein Schicht-zu-Schicht-Zufall)
-    smooth = np.cumsum(rng.normal(0.0, 0.15, len(zc)))
-    smooth -= np.linspace(smooth[0], smooth[-1], len(zc))
-    log_s = log_s + np.clip(smooth, -0.5, 0.5)
-    n_an = int(rng.integers(0, 3))          # 0-2 duenne Anomalien
-    for _ in range(n_an):
-        k = int(rng.integers(3, len(zc) - 1))   # ab ~8 m Tiefe
-        log_s[k] += rng.uniform(0.5, 1.5)       # +0.5..1.5 dex lokal
-    return np.clip(10 ** log_s, 1e-4, 10.0)
+# make_realistic_model kommt jetzt aus main_clean_00 (m.make_realistic_model),
+# damit Training (frac_realistic_train) und Benchmark dieselben Modelle nutzen.
 
 
 def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
@@ -591,7 +576,9 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
     for i in range(int(cfg.get("n_benchmark_realistic", 5))):
         seed_i = int(cfg["seed"]) + 200 + i
         test_models.append((f"Realistisch seed={seed_i}",
-                            make_realistic_model(thicknesses, seed=seed_i)))
+                            m.make_realistic_model(
+                                thicknesses, seed=seed_i,
+                                sigma_range=tuple(cfg["sigma_range"]))))
     # Defensiv: jedes Testmodell muss n_layer Werte haben (12 Schichten + Halbraum)
     for _nm, _tm in test_models:
         assert len(_tm) == n_layer, \
@@ -776,24 +763,50 @@ def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
     print(f"Modell-Diagramme: {out_prefix}_models.(png/pdf) + "
           f"{out_prefix}_models_logdepth.(png/pdf) (log-Tiefe)")
 
-    # Daten-Fit + FFNN-Losskurve
+    # Daten-Fit: wahre Forward vs FFNN/NN/SimPEG-Forward (pro Modell eine Farbe,
+    # FF-Rechnungen aller Modelle gebatcht in je EINEM GPU-Durchlauf) + Losskurve
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
     ax = axes[0]
-    for e in benchmark:
-        t = np.asarray(times)
-        ax.plot(t, np.abs(e["data"]), ".", ms=3, label=f"beobachtet ({e['name'][:12]})")
-        m_ln = torch.log(torch.as_tensor(
-            np.array(e["ffnn_warm_model"]), dtype=torch.float64,
-            device=device)).unsqueeze(0)
+    t = np.asarray(times)
+
+    def _ff_batch(key):
+        mods = np.array([e[key] for e in benchmark], dtype=np.float64)
         with torch.no_grad():
-            dp = ff_forward_torch(m_ln, C).cpu().numpy()[0]
-        ax.plot(t, np.abs(dp), "-", lw=1, label=f"FF(dpred FFNN) ({e['name'][:12]})")
-        nd = m.compute_noise_dt(t, n_stacks=n_stacks)
-        ax.plot(t, 3 * nd, "k--", lw=0.8, label="3*noise_dt (Floor)")
+            m_ln = torch.log(torch.as_tensor(mods, dtype=torch.float64,
+                                              device=device))
+            return ff_forward_torch(m_ln, C).cpu().numpy()
+
+    ff_warm = _ff_batch("ffnn_warm_model")
+    ff_nn = _ff_batch("nn_model")
+    has_sp = all("simpeg_model" in e for e in benchmark)
+    ff_sp = _ff_batch("simpeg_model") if has_sp else None
+    for i, e in enumerate(benchmark):
+        c = plt.cm.tab20(i / max(1, len(benchmark) - 1))
+        ax.plot(t, np.abs(e["field_data"]), color="k", lw=1.1, alpha=0.75)
+        ax.plot(t, np.abs(e["data"]), ".", color="0.75", ms=2)
+        ax.plot(t, np.abs(ff_warm[i]), "-", color=c, lw=1.4)
+        ax.plot(t, np.abs(ff_nn[i]), "--", color=c, lw=0.8, alpha=0.7)
+        if ff_sp is not None:
+            ax.plot(t, np.abs(ff_sp[i]), ":", color=c, lw=1.1, alpha=0.85)
+    ax.plot(t, 3 * m.compute_noise_dt(t, n_stacks=n_stacks), "k--", lw=1.2)
     ax.set_xscale("log"); ax.set_yscale("log")
     ax.set_xlabel("t (s)"); ax.set_ylabel("|dB/dt| (T/s)")
-    ax.grid(True, alpha=0.3); ax.legend(fontsize=6)
-    ax.set_title("Daten-Fit FFNN (verrauscht, Floor-Cut aktiv)")
+    ax.grid(True, alpha=0.3)
+    from matplotlib.lines import Line2D
+    handles = [
+        Line2D([], [], color="k", lw=1.1, label="wahre Forward (SimPEG, rauschfrei)"),
+        Line2D([], [], marker=".", ls="", color="0.75", label="beobachtet (verrauscht)"),
+        Line2D([], [], lw=1.4, color="tab:red",
+               label="FF(FFNN warm) - Farbe je Modell"),
+        Line2D([], [], ls="--", lw=0.8, color="tab:green", label="FF(NN one-pass)"),
+        Line2D([], [], color="k", ls="--", lw=1.2, label="3*noise_dt (Floor)"),
+    ]
+    if ff_sp is not None:
+        handles.insert(4, Line2D([], [], ls=":", lw=1.1, color="tab:blue",
+                                  label="FF(SimPEG-Inv)"))
+    ax.legend(handles=handles, fontsize=7)
+    ax.set_title(f"Daten-Fit: wahr vs FFNN/NN/SimPEG "
+                 f"({len(benchmark)} Modelle ueberlagert)")
     ax = axes[1]
     for e in benchmark:
         ax.plot(e["ffnn_hist"], label=e["name"][:14])
@@ -903,7 +916,8 @@ def main():
         n_workers=cfg["n_workers"], seed=cfg["seed"],
         output_file=os.path.join(run_dir, "tdem_ffnn_data.npz"),
         cache_json=m.training_cache_name(cfg["n_samples"], cfg["seed"],
-                                        cfg["sigma_range"]))
+                                        cfg["sigma_range"]),
+        frac_realistic=cfg.get("frac_realistic_train", 0.0))
 
     # --- Phase 2: one-pass Inversions-NN (Warm-Start), 1 Mitglied
     print(f"\n--- Phase 2: one-pass NN (Warm-Start), {cfg['epochs']} Epochen ---")

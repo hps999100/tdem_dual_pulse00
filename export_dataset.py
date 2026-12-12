@@ -54,6 +54,8 @@ def main():
     ap.add_argument("--radius-max", type=float, default=100.0)
     ap.add_argument("--current-min", type=float, default=1.0)
     ap.add_argument("--current-max", type=float, default=20.0)
+    ap.add_argument("--frac-realistic", type=float, default=0.6,
+                    help="Anteil glatter realistischer Modelle (Rest Zufall)")
     ap.add_argument("--n-times", type=int, default=None,
                     help="Zeitkanaele (default aus DEV_CONFIG)")
     args = ap.parse_args()
@@ -83,6 +85,7 @@ def main():
         radius=(args.radius_min, args.radius_max),
         current=(args.current_min, args.current_max),
         n_workers=cfg["n_workers"],
+        frac_realistic=args.frac_realistic,
         seed=args.seed,
         output_file=out_npz,
         cache_json=None,

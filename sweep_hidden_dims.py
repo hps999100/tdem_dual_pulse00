@@ -136,6 +136,7 @@ def main():
             radius=cfg["radius"], current=cfg["current"],
             n_workers=cfg["n_workers"], seed=SWEEP["seed"],
             output_file=data_file,
+            frac_realistic=SWEEP.get("frac_realistic_train", 0.6),
         )
 
     # Hold-out-Testindizes exakt wie in train_inversion_mlp (gleicher
