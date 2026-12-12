@@ -526,7 +526,8 @@ def make_realistic_model(thicknesses, seed=None):
     + 0-2 duenne Anomalien (Floez-artig) im Bereich 30-120 m. """
     rng = np.random.default_rng(seed)
     zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
-    zc = 0.5 * (zb[:-1] + zb[1:])
+    zc = 0.5 * (zb[:-1] + zb[1:])                    # 12 Schichtmitten
+    zc = np.append(zc, zb[-1] + thicknesses[-1])     # + Halbraum -> 13 Werte
     s_top = 10 ** rng.uniform(-3.0, -1.0)
     s_bot = 10 ** rng.uniform(-2.0, 0.5)
     log_s = np.log10(s_top) + (np.log10(s_bot) - np.log10(s_top)) * zc / zc[-1]
