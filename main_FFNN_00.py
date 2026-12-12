@@ -211,12 +211,16 @@ def ff_forward_torch(m_ln, C):
 
 
 def validate_forward(C, thicknesses, times, src_location, rx_location,
-                     radius, current, n_check=5, seed=1, device="cuda"):
+                     radius, current, n_check=5, seed=1, device="cuda",
+                     out_prefix=None):
     """ Vergleicht den torch-FF mit SimPEG-dpred auf n_check Zufallsmodellen.
-    Liefert max. relativen Fehler; assert < 1e-6 (gleiche Filter -> praktisch exakt).
+    Liefert max. relativen Fehler; assert < 1e-6 (gleiche Filter -> praktisch
+    exakt). Mit out_prefix werden zwei Diagramme gespeichert: dB/dt-Kurven
+    (SimPEG vs torch-FF, log-log) und relativer Fehler je Kanal.
     """
     np.random.seed(seed)
     worst = 0.0
+    checks = []  # (mod, d_sp, d_ff)
     for i in range(n_check):
         mod = m.generate_random_1d_model(len(thicknesses) + 1, (1e-4, 10.0))
         d_sp = m.run_1d_tdem_forward(thicknesses, mod, times, src_location,
@@ -229,10 +233,37 @@ def validate_forward(C, thicknesses, times, src_location, rx_location,
         rel = np.max(np.abs(d_ff - d_sp)[np.abs(d_sp) > 1e-14 * scale]
                      / np.abs(d_sp)[np.abs(d_sp) > 1e-14 * scale])
         worst = max(worst, float(rel))
+        checks.append((mod, d_sp, d_ff))
     print(f"FF-Validierung: torch-FF vs SimPEG, max rel. Fehler = {worst:.3e} "
           f"({n_check} Modelle, R={radius} m, I={current} A)")
     assert worst < 1e-6, (f"torch-FF weicht von SimPEG ab (rel={worst:.3e}) - "
                            f"Port/Filters stimmen nicht ueberein!")
+    if out_prefix:
+        import matplotlib.pyplot as plt
+        fig, axes = plt.subplots(1, 2, figsize=(12.5, 5))
+        ax = axes[0]
+        for i, (mod, d_sp, d_ff) in enumerate(checks):
+            ax.plot(times, np.abs(d_sp), "-", lw=1.6, label=f"SimPEG Modell {i}")
+            ax.plot(times, np.abs(d_ff), "--", lw=1.2,
+                    label=f"torch-FF Modell {i}")
+        ax.set_xscale("log"); ax.set_yscale("log")
+        ax.set_xlabel("t (s)"); ax.set_ylabel("|dB/dt| (T/s)")
+        ax.set_title(f"Forward-Validierung: SimPEG vs torch-FF (R={radius} m, "
+                     f"I={current} A)")
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=6, ncol=2)
+        ax = axes[1]
+        for i, (mod, d_sp, d_ff) in enumerate(checks):
+            rel_ch = np.abs(d_ff - d_sp) / np.maximum(np.abs(d_sp), 1e-300)
+            ax.plot(times, rel_ch, "o-", ms=3, lw=1, label=f"Modell {i}")
+        ax.axhline(1e-6, color="r", ls="--", lw=1, label="assert 1e-6")
+        ax.set_xscale("log"); ax.set_yscale("log")
+        ax.set_xlabel("t (s)"); ax.set_ylabel("rel. Fehler je Kanal")
+        ax.set_title(f"max rel. Fehler gesamt = {worst:.2e}")
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=7)
+        fig.tight_layout()
+        fig.savefig(out_prefix + ".png", dpi=150)
+        fig.savefig(out_prefix + ".pdf")
+        print(f"Forward-Validierungs-Plot: {out_prefix}.png/.pdf")
     return worst
 
 
@@ -564,7 +595,9 @@ def main():
           f"n_layer={C['thicknesses'].shape[0] + 1}")
     fwd_err = validate_forward(C, thicknesses, times, src_location,
                                 rx_location, radius_test, current_test,
-                                n_check=cfg["n_check_forward"], device=device)
+                                n_check=cfg["n_check_forward"], device=device,
+                                out_prefix=os.path.join(
+                                    run_dir, "ffnn_forward_validation"))
 
     # --- Phase 4: Benchmark
     print("\n--- Phase 4: Benchmark (NN one-pass vs FFNN kalt/warm vs SimPEG) ---")
