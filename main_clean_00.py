@@ -73,7 +73,7 @@ import simpeg.electromagnetics.time_domain as tdem
 # --- Modus -------------------------------------------------------------------
 # DEV_MODE = True  -> DEV_CONFIG (Schnelltest, Iterieren beim Entwickeln)
 # DEV_MODE = False -> FULL_CONFIG (Produktionslauf)
-DEV_MODE = True
+DEV_MODE = False  # FULL-Produktionslauf (DEV_MODE=True fuer Schnelltest)
 
 # Klassische SimPEG-Referenz-Inversion (nur wenige Testfaelle am Ende,
 # minutenlang). Fallback-Wert; in DEV_CONFIG/FULL_CONFIG ueber den Key
@@ -1558,8 +1558,14 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
     if plot:
         import matplotlib.pyplot as plt
         n = len(summary["models"])
-        fig, axes = plt.subplots(1, n, figsize=(4.5 * n, 5), sharey=True)
-        axes = np.atleast_1d(axes)
+        ncols = min(n, 5)
+        nrows = int(np.ceil(n / ncols))
+        fig, axes = plt.subplots(nrows, ncols,
+                                  figsize=(4.5 * ncols, 5 * nrows),
+                                  sharey=True)
+        axes = np.atleast_1d(axes).ravel()
+        for ax in axes[n:]:
+            ax.axis("off")
         for ax, mm in zip(axes, summary["models"]):
             z, s = _model_to_depth_profile(np.array(mm["true_model"]),
                                            thicknesses)
