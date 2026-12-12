@@ -120,6 +120,9 @@ DEV_CONFIG = {
     "reg_type": "l1",         # "l1" = smooth-L1 (kantenerhaltend) oder "l2"
     "warm_frac": 0.5,         # Anteil der Jitter-Starts um den Warm-Start (0 = kalt)
     "warm_jitter": 0.3,       # Jitter in dex (log10 sigma) um den Warm-Start
+    # Tiefen-Fokus: Reg ausserhalb des Fensters staerker glaetten, Auswertung
+    # (Faktor_focus) nur ueber Schichten im Fenster; Plot grau schattiert
+    "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
     "n_check_forward": 5,     # Validierung torch-FF vs SimPEG
     # Benchmark
     "benchmark_noise": True,
@@ -146,6 +149,7 @@ FULL_CONFIG = {
     "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,
     "reg_type": "l1",
     "warm_frac": 0.5, "warm_jitter": 0.3,
+    "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
     "n_check_forward": 5,
     "benchmark_noise": True,
     "klassische_inversion": True, "max_iter_simpeg": 150,
@@ -354,7 +358,8 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
                      early_stop_patience=40, early_stop_tol=1e-4,
                      optimizer="nadam", beta0=50.0, beta_cooling=0.97,
                      beta_min=1.0, reg_type="l1",
-                     warm_frac=0.5, warm_jitter=0.3):
+                     warm_frac=0.5, warm_jitter=0.3,
+                     focus_top_m=0.0, focus_bottom_m=1e9, focus_w_out=1.0):
     """ FFNN-Inversion fuer M Sondierungen GLEICHER Geometrie in EINEM GPU-Batch.
 
     datas: (M, n_times) dB/dt. Alle M*n_starts Starts laufen parallel als eine
@@ -386,6 +391,17 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
     dobs_t = torch.as_tensor(np.log10(np.abs(datas) + 1e-300),
                               dtype=torch.float64, device=device)
     m_ref = torch.as_tensor(m_ref_log10, dtype=torch.float64, device=device)
+
+    # Tiefen-Fokus: Reg-Gewichte pro Schicht/Schichtgrenze - 1.0 im Fenster
+    # [focus_top_m, focus_bottom_m], focus_w_out ausserhalb (dort staerker glaetten)
+    zb = np.concatenate(([0.0], np.cumsum(C["thicknesses"].cpu().numpy())))
+    ftop, fbot, w_out = (float(focus_top_m), float(focus_bottom_m),
+                        float(focus_w_out))
+    w_layer = np.where((zb[1:] > ftop) & (zb[:-1] < fbot), 1.0, w_out)
+    bnd = zb[1:n_layer]
+    w_bnd = np.where((bnd >= ftop) & (bnd <= fbot), 1.0, w_out)
+    w_layer_t = torch.as_tensor(w_layer, dtype=torch.float64, device=device)
+    w_bnd_t = torch.as_tensor(w_bnd, dtype=torch.float64, device=device)
 
     # Multi-Start: pro Modell Start 0 = warm (falls gegeben), Rest jitter/random
     rng = np.random.default_rng(seed)
@@ -432,8 +448,8 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
             smooth = torch.sqrt(dmv ** 2 + 1e-6)
         else:
             smooth = dmv ** 2
-        loss_r = beta_t * ((reg_alpha_s * (mv - m_ref) ** 2).mean()
-                           + reg_alpha_x * smooth.mean())
+        loss_r = beta_t * ((w_layer_t * (mv - m_ref) ** 2).mean()
+                           + reg_alpha_x * (w_bnd_t * smooth).mean())
         loss = loss_d + loss_r
         loss.backward()
         opt.step()
@@ -491,6 +507,17 @@ def _med_factor(sol, ref):
     return float(10 ** np.median(np.abs(np.log10(sol) - np.log10(ref))))
 
 
+def _med_factor_window(sol, ref, thicknesses, top, bottom):
+    """ Median-Faktor nur ueber Schichten, die das Fenster [top, bottom] m
+    ueberlappen (Fokus-Auswertung, z. B. 25-200 m). """
+    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
+    in_win = (zb[1:] > top) & (zb[:-1] < bottom)
+    if not in_win.any():
+        return float("nan")
+    return float(10 ** np.median(
+        np.abs(np.log10(sol[in_win]) - np.log10(ref[in_win]))))
+
+
 def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   src_location, rx_location, radius_test, current_test,
                   device, run_dir):
@@ -503,6 +530,8 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
     te = float(t_off["t_excl"])
     n_stacks = cfg["n_stacks"]
     nfk = float(cfg["noise_floor_k"])
+    ftop = float(cfg.get("focus_top_m", 0.0))
+    fbot = float(cfg.get("focus_bottom_m", 1e9))
     nd = m.compute_noise_dt(times, n_stacks=n_stacks)
     zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
     two_layer = np.full(n_layer, 0.01)
@@ -560,7 +589,9 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   beta_min=cfg.get("beta_min", 1.0),
                   reg_type=cfg.get("reg_type", "l1"),
                   warm_frac=cfg.get("warm_frac", 0.5),
-                  warm_jitter=cfg.get("warm_jitter", 0.3))
+                  warm_jitter=cfg.get("warm_jitter", 0.3),
+                  focus_top_m=ftop, focus_bottom_m=fbot,
+                  focus_w_out=cfg.get("focus_w_out", 1.0))
     print(f"  FFNN kalt: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
     r_cold = invert_ffnn_multi(C, datas, times, radius_test, current_test,
                               device, m0_warm=None, **common)
@@ -589,12 +620,16 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
             "t_excl_s": te, "n_usable_channels": r_warm[mi]["n_usable_channels"],
             "nn_model": nn_models[mi].tolist(),
             "nn_factor": _med_factor(nn_models[mi], true_model),
+            "nn_factor_focus": _med_factor_window(nn_models[mi], true_model,
+                                                  thicknesses, ftop, fbot),
             "nn_time_s": t_nns[mi],
             "ffnn_cold_factor": _med_factor(r_cold[mi]["sigma_best"], true_model),
             "ffnn_warm_model": r_warm[mi]["sigma_best"].tolist(),
             "ffnn_warm_p16": r_warm[mi]["p16"].tolist(),
             "ffnn_warm_p84": r_warm[mi]["p84"].tolist(),
             "ffnn_warm_factor": _med_factor(r_warm[mi]["sigma_best"], true_model),
+            "ffnn_warm_factor_focus": _med_factor_window(
+                r_warm[mi]["sigma_best"], true_model, thicknesses, ftop, fbot),
             "ffnn_cold_time_s": r_cold[mi]["runtime_s"],
             "ffnn_warm_time_s": r_warm[mi]["runtime_s"],
             "ffnn_hist": r_warm[mi]["hist"],
@@ -602,20 +637,27 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
         if sp_model is not None:
             e["simpeg_model"] = sp_model.tolist()
             e["simpeg_factor"] = _med_factor(sp_model, true_model)
+            e["simpeg_factor_focus"] = _med_factor_window(
+                sp_model, true_model, thicknesses, ftop, fbot)
             e["simpeg_time_s"] = t_sp
         out.append(e)
         print(f"  [{name}] NN one-pass: Faktor {e['nn_factor']:.2f} "
               f"({t_nns[mi]*1e3:.1f} ms) | FFNN kalt: {e['ffnn_cold_factor']:.2f} "
               f"| FFNN warm: {e['ffnn_warm_factor']:.2f} "
+              f"(Fokus {ftop:.0f}-{fbot:.0f} m: {e['ffnn_warm_factor_focus']:.2f}) "
               f"(Batch-Anteil {r_warm[mi]['runtime_s']*1e3:.0f} ms)"
               + (f" | SimPEG: {e['simpeg_factor']:.2f} ({t_sp:.1f} s)"
                  if sp_model is not None else ""))
     return out
 
 
-def _draw_model_panel(ax, e, thicknesses):
+def _draw_model_panel(ax, e, thicknesses, focus=None):
     """ Ein Benchmark-Modell als Tiefenprofil-Panel: wahr / NN one-pass /
-    FFNN warm (+ p16/p84-Band aus den Multi-Starts) / SimPEG. """
+    FFNN warm (+ p16/p84-Band aus den Multi-Starts) / SimPEG.
+    focus=(top, bottom): Bereich ausserhalb des Fokus-Fensters grau schattieren. """
+    if focus is not None and focus[1] < 1e8:
+        ax.axhspan(-focus[0], 0.0, color="grey", alpha=0.15)
+        ax.axhspan(-focus[1], -1e4, color="grey", alpha=0.15)
     z, s = m._model_to_depth_profile(np.array(e["true_model"]), thicknesses)
     ax.plot(s, z, "k-", lw=2.5, label="wahr")
     z, s = m._model_to_depth_profile(np.array(e["nn_model"]), thicknesses)
@@ -637,7 +679,7 @@ def _draw_model_panel(ax, e, thicknesses):
 
 
 def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
-                   device, out_prefix, n_stacks=1024):
+                   device, out_prefix, n_stacks=1024, focus=None):
     import matplotlib.pyplot as plt
     n = len(benchmark)
     # Grid ueber alle Modelle (z. B. 10 = 2x5)
@@ -649,7 +691,7 @@ def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
     for ax in axes[n:]:
         ax.axis("off")
     for i, (ax, e) in enumerate(zip(axes, benchmark)):
-        _draw_model_panel(ax, e, thicknesses)
+        _draw_model_panel(ax, e, thicknesses, focus)
         ax.set_title(f"{i}: {e['name'][:26]}", fontsize=8)
     axes[0].set_ylabel("Tiefe (m)")
     fig.suptitle(f"FFNN-Benchmark ({n} Modelle, R={radius_test} m, "
@@ -662,7 +704,7 @@ def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
     # zusaetzlich EIN Diagramm pro Modell
     for i, e in enumerate(benchmark):
         fig1, ax1 = plt.subplots(figsize=(5, 6))
-        _draw_model_panel(ax1, e, thicknesses)
+        _draw_model_panel(ax1, e, thicknesses, focus)
         ax1.set_title(f"{i}: {e['name']}  (FFNN warm Faktor "
                       f"{e['ffnn_warm_factor']:.2f}, NN {e['nn_factor']:.2f}"
                       + (f", SimPEG {e['simpeg_factor']:.2f}"
@@ -844,7 +886,9 @@ def main():
     print(f"Ergebnisse: {os.path.join(run_dir, 'ffnn_results.json')}")
     plot_benchmark(benchmark, thicknesses, C, times, radius_test,
                    current_test, device, os.path.join(run_dir, "ffnn"),
-                   n_stacks=cfg["n_stacks"])
+                   n_stacks=cfg["n_stacks"],
+                   focus=(cfg.get("focus_top_m", 0.0),
+                          cfg.get("focus_bottom_m", 1e9)))
     print(f"\nGesamtlaufzeit: {time.time() - t0:.1f} s")
 
 
