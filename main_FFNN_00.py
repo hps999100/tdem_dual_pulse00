@@ -104,8 +104,9 @@ DEV_CONFIG = {
     "n_starts": 8,            # Multi-Starts (parallel als ein GPU-Batch)
     "n_iter": 300,           # Adam-Schritte durch das torch-FF
     "inv_lr": 0.05,          # Lernrate im log10-sigma-Raum
-    "reg_alpha_x": 0.5,       # Glaettung (log10-sigma-Differenzen)
-    "reg_alpha_s": 0.01,     # Referenzmodell (log10 1e-2 = -2)
+    "reg_alpha_x": 0.1,       # Glaettung (log10-sigma-Differenzen) - klein halten,
+                               # sonst plattiert das Modell (wenig Sensitivitaet in der Tiefe)
+    "reg_alpha_s": 0.001,    # Referenzmodell-Pull (log10 1e-2 = -2) - klein, sonst Bias
     "w_clip": 1e4,           # SNR^2-Gewichtung gedeckelt
     "n_benchmark_random": 7,     # zusaetzliche Zufalls-Untergruende im Benchmark
                                  # (3 kanonisch + 7 zufaellig = 10 Diagramme)
@@ -132,7 +133,7 @@ FULL_CONFIG = {
     "train_noise": True, "n_stacks_train": (256.0, 4096.0),
     "noise_floor_k": 3.0, "n_stacks": 1024,
     "n_starts": 16, "n_iter": 300, "inv_lr": 0.05,
-    "reg_alpha_x": 0.5, "reg_alpha_s": 0.01, "w_clip": 1e4,
+    "reg_alpha_x": 0.1, "reg_alpha_s": 0.001, "w_clip": 1e4,
     "n_benchmark_random": 7, "early_stop_patience": 40, "early_stop_tol": 1e-4,
     "n_check_forward": 5,
     "benchmark_noise": True,
@@ -337,7 +338,7 @@ def validate_forward(C, thicknesses, times, src_location, rx_location,
 def invert_ffnn_multi(C, datas, times, radius, current, device,
                      dead_time=0.0, n_stacks=1024, noise_floor_k=3.0,
                      sigma_bounds=(1e-4, 10.0), n_starts=8, n_iter=300,
-                     lr=0.05, reg_alpha_x=0.5, reg_alpha_s=0.01, w_clip=1e4,
+                     lr=0.05, reg_alpha_x=0.1, reg_alpha_s=0.001, w_clip=1e4,
                      m0_warm=None, seed=42, m_ref_log10=-2.0,
                      early_stop_patience=40, early_stop_tol=1e-4):
     """ FFNN-Inversion fuer M Sondierungen GLEICHER Geometrie in EINEM GPU-Batch.
