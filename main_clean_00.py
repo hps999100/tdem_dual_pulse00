@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # =============================================================================
-# TODO (noch NICHT programmiert):
+# TODO (offen; bereits umgesetzte Punkte sind markiert):
 # 1. xyz-Empfaengerpunkte: Messpunkte unabhaengig von der Quelle aufnehmbar
 #    (Sender anfangs auf [0,0,0]), wie in SimPEG - d. h. rx_location als Liste
 #    von xyz-Punkten statt nur ko-lokal [0,0,0.5]; mehrere Empfaenger je
@@ -18,27 +18,20 @@
 # 4. Darstellung/Umgang mit Unsicherheit (Rauschen/Konfidenz):
 #    - Daten-Unsicherheit ist analytisch bekannt (compute_noise_dt) ->
 #      Fehlerbalken im Daten-Plot, im JSON reporten
-#    - Modell-Unsicherheit via MC-Dropout (Dropout schon im Netz): T Stochastik-
-#      Passen bei invert_direct, pro Schicht Quantile p16/p50/p84 in log10 sigma
-#      -> Konfidenzband im Tiefenprofil + JSON-Export; optional Ensemble
-#      (K Netze, versch. seeds) statt MC-Dropout
-#    - optional Noise-Augmentation im Training (train_noise + n_stacks_train,
-#      on-the-fly geseeded auf die SimPEG-Kurven) -> NN lernt verrauschte
-#      Feldkurven; Benchmark clean vs. verrauscht zeigt den Effekt
-# 5. Stacking/Rauschen im NN beruecksichtigen (derzeit nur ueber das
-#    Rauschmodell in Benchmark + SimPEG-Misfit, NICHT im Netz):
+#    - UMGESETZT: Ensemble (K Netze, versch. seeds, n_ensemble) -> Median +
+#      p16/p84 als Konfidenzband im Tiefenprofil + JSON-Export
+#    - UMGESETZT: Noise-Augmentation im Training (train_noise +
+#      n_stacks_train, on-the-fly geseeded auf die SimPEG-Kurven, plus
+#      Noise-Floor-Cut k*noise_dt) -> NN lernt verrauschte Feldkurven
+# 5. Stacking/Rauschen im NN als INPUT-Features (offen; derzeit nur
+#    Noise-Augmentation + Kanalmaske, NICHT noise_dt/SNR als Feature):
 #    - noise_dt je Kanal (oder SNR) als zusaetzliche Input-Features
 #      (damit das Netz lernt, welche Zeiten/Channels vertrauenswuerdig
 #      sind - Totzeit unten, Rauschdecke oben)
-#    - optional Noise-Augmentation im Training mit variablem n_stacks
-#      (on-the-fly, geseeded), damit das NN verschiedene Stacking-Level
-#      verkraftet
-# 6. Totzeit-Maske konsistent im TRAINING anwenden: Phase-1-Kurven sind
-#    reine SimPEG-Post-Off-Antworten (kein Hardware-Totzeit-Artefakt),
-#    aber invert_direct nullt Kanaele t < t_excl -> train/inference-
-#    Mismatch an den fruehen Kanaelen. Loesung: pro Trainingsprobe die
-#    Kanaele t < turnoff_exclusion_time(R_i, I_i) in _build_inv_features
-#    ebenfalls nullen, damit Training und Inferenz dieselbe Maske sehen.
+# 6. UMGESETZT: Totzeit-Maske konsistent im TRAINING (train_noise=True):
+#    pro Trainingsprobe werden die Kanaele t < turnoff_exclusion_time(R_i, I_i)
+#    in _build_inv_features maskiert (auf 0 gesetzt, normalisierter Raum) -
+#    Training und Inferenz (invert_direct) sehen dieselbe Maske.
 # =============================================================================
 # =============================================================================
 # REFERENZEN (ML/NN-Inversion & Surrogate fuer TDEM/AEM):
@@ -185,6 +178,14 @@ DEV_CONFIG = {
     "batch_size": 256,                        # Batch-Groesse (DEV klein)
     "lr": 1e-3,                              # Lernrate
 
+    # Rauschen / Noise-Floor (FGM3D-Modell, SENSOR_BW_HZ oben; TODO 5/6):
+    "train_noise": True,                     # Noise-Augmentation im Training:
+                                             # SimPEG-Kurven on-the-fly verrauschen
+    "n_stacks_train": (256.0, 4096.0),       # n_stacks je Trainingsprobe
+                                             # (Skalar fix oder (min, max) log-uniform)
+    "noise_floor_k": 3.0,                    # Cut: Kanaele mit |dB/dt| < k*noise_dt
+                                             # werden in NN + SimPEG maskiert
+
     # Phase 3: Inversion / Multi-Test
     "n_stacks": 1024,                        # Stackings pro Sondierung
                                              # (Feldfall; Rauschen sinkt
@@ -242,6 +243,11 @@ FULL_CONFIG = {
     "epochs": 300,
     "batch_size": 2048,                       # grosszuegig auf der 4070 moeglich
     "lr": 2e-3,                             # Lernrate (linear mit Batch skaliert)
+
+    # Rauschen / Noise-Floor (FGM3D-Modell, SENSOR_BW_HZ oben; TODO 5/6):
+    "train_noise": True,                     # Noise-Augmentation im Training
+    "n_stacks_train": (256.0, 4096.0),       # n_stacks je Trainingsprobe (log-uniform)
+    "noise_floor_k": 3.0,                    # Cut: |dB/dt| < k*noise_dt -> maskiert
 
     # Phase 3: Inversion / Multi-Test
     "n_stacks": 1024,                        # wie DEV-validiert (Feldfall)
@@ -362,21 +368,33 @@ def turnoff_exclusion_time(radius_m, current_a,
         dict mit L, R_loop, tau, i_star, t_clamp, t_excl (= t_clamp+t_tail),
         alle Zeiten in Sekunden. Faustformel: t_excl ~ L*I0/V_c, da
         tau << t_clamp (Totzeit wird von der Klempphase dominiert).
+
+    Array-sicher: radius_m/current_a als Arrays -> t_excl als Array
+    (je Probe eigene Geometrie, z. B. Totzeit-Maske im Training, TODO 6).
     """
     L = loop_inductance(radius_m, wire_radius_m, n_turns)
     R_loop = loop_resistance(radius_m, wire_radius_m, n_turns)
     tau = L / (R_loop + r_parallel)
     i_star = clamp_voltage / r_parallel
-    if current_a > i_star and R_loop > 0.0:
-        t_clamp = (L / R_loop) * np.log(
-            (clamp_voltage + R_loop * current_a)
-            / (clamp_voltage + R_loop * i_star)
-        )
-    else:
-        t_clamp = 0.0
+    # array-sicher (radius_m/current_a duerfen Arrays sein, TODO 6):
+    ca = np.asarray(current_a, dtype=np.float64)
+    rl = np.asarray(R_loop, dtype=np.float64)
+    over = (ca > i_star) & (rl > 0.0)
+    t_clamp = np.where(
+        over,
+        (L / rl) * np.log((clamp_voltage + rl * ca)
+                          / (clamp_voltage + rl * i_star)),
+        0.0,
+    )
     t_excl = t_clamp + tau * np.log(1.0 / residual_fraction)
-    return {"L": L, "R_loop": R_loop, "tau": tau, "i_star": i_star,
-            "t_clamp": t_clamp, "t_excl": t_excl}
+
+    def _sc(v):  # Skalar -> float, Array bleibt Array
+        a = np.asarray(v, dtype=np.float64)
+        return float(a) if a.ndim == 0 else a
+
+    return {"L": _sc(L), "R_loop": _sc(R_loop), "tau": _sc(tau),
+            "i_star": _sc(i_star), "t_clamp": _sc(t_clamp),
+            "t_excl": _sc(t_excl)}
 
 
 def run_1d_tdem_forward(thicknesses, sigma_model, times,
@@ -780,19 +798,41 @@ class TDEMInversionMLP(nn.Module):
         return self.network(x)
 
 
-def _build_inv_features(responses, times, radii=None, currents=None):
+def _build_inv_features(responses, times, radii=None, currents=None,
+                        noise_dt=None, noise_floor_k=0.0, dead_time=0.0,
+                        return_mask=False):
     """Eingabematrix fürs Inversionsnetz (log-Raum):
     log10|dB/dt| je Kanal + log10(t) je Kanal + optional log10(radius/current).
     responses: (n, n_times) oder (n_times,); times: (n_times,)
+
+    Maske (return_mask=True -> Rueckgabe (x, mask), mask (n, n_times)):
+    Kanal nutzbar, wenn t >= dead_time UND |dB/dt| >= noise_floor_k*noise_dt
+    (Rauschdecke; nur wenn noise_floor_k > 0 und noise_dt gegeben).
+    dead_time: Skalar oder (n,); noise_dt: (n_times,) oder (n, n_times).
     """
     responses = np.atleast_2d(np.asarray(responses, dtype=np.float64))
-    t_log = np.log10(np.asarray(times, dtype=np.float64))
+    times = np.asarray(times, dtype=np.float64)
+    t_log = np.log10(times)
     feats = [np.log10(np.abs(responses) + 1e-30),
              np.broadcast_to(t_log, responses.shape)]
     if radii is not None and currents is not None:
         feats.append(np.log10(np.asarray(radii, dtype=np.float64))[:, None])
         feats.append(np.log10(np.asarray(currents, dtype=np.float64))[:, None])
-    return np.hstack(feats)
+    x = np.hstack(feats)
+    if not return_mask:
+        return x
+    te = np.asarray(dead_time, dtype=np.float64)
+    if te.ndim == 0:
+        mask = times[None, :] >= float(te)
+    else:
+        mask = times[None, :] >= np.atleast_1d(te)[:, None]
+    mask = np.broadcast_to(mask, responses.shape)
+    if noise_floor_k > 0.0 and noise_dt is not None:
+        nd = np.asarray(noise_dt, dtype=np.float64)
+        if nd.ndim == 1:
+            nd = np.broadcast_to(nd[None, :], responses.shape)
+        mask = mask & (np.abs(responses) >= noise_floor_k * nd)
+    return x, mask
 
 
 def train_inversion_mlp(responses, models, times, n_model_params,
@@ -802,7 +842,9 @@ def train_inversion_mlp(responses, models, times, n_model_params,
                         radii=None, currents=None,
                         seed=42, split=(0.6, 0.2, 0.2),
                         checkpoint_every=25,
-                        checkpoint_file="tdem_inversion_checkpoint.pth"):
+                        checkpoint_file="tdem_inversion_checkpoint.pth",
+                        train_noise=False, n_stacks_train=1024,
+                        noise_floor_k=3.0):
     """Trainiert das End-to-End-Inversionsnetz (Kurve -> log10 sigma).
 
     Nutzt die (Kurve, Modell)-Paare aus Phase 1 (SimPEG-Forward)
@@ -810,18 +852,60 @@ def train_inversion_mlp(responses, models, times, n_model_params,
     Ziel: log10(sigma) je Schicht (nie negativ); Eingabe: log10|dB/dt|,
     log10(t) je Kanal und Konditionierung - alles z-score-normalisiert.
 
+    train_noise=True: Noise-Augmentation (TODO 5/6) - jede Kurve on-the-fly
+    mit FGM3D-Rauschen verrauschen (n_stacks_train: Skalar oder (min, max)
+    log-uniform je Probe); Kanaele unter der Totzeit (t_excl aus R_i, I_i)
+    bzw. unter der Rauschdecke (noise_floor_k * noise_dt) werden in den
+    Features auf 0 gesetzt (normalisierter Raum) - Training und Inferenz
+    sehen dieselbe Maske.
+
     Rueckgabe: model, train_losses, norm_stats, metrics
     (RMSE in log10-sigma-Raum je Partition; test = Hold-out)
     """
     import copy
 
-    x_raw = _build_inv_features(responses, times, radii, currents)
+    responses = np.atleast_2d(np.asarray(responses, dtype=np.float64))
+    if train_noise:
+        # Noise-Augmentation + Maske (TODO 5/6): FGM3D-Rauschen on-the-fly,
+        # n_stacks je Probe (Skalar oder (min, max) log-uniform)
+        rng_n = np.random.default_rng(seed + 777)
+        ns = n_stacks_train
+        if isinstance(ns, (tuple, list)):
+            ns_arr = 10 ** rng_n.uniform(np.log10(float(ns[0])),
+                                        np.log10(float(ns[1])),
+                                        responses.shape[0])
+        else:
+            ns_arr = np.full(responses.shape[0], float(ns))
+        nd_all = compute_noise_dt(times, n_stacks=ns_arr)
+        resp_in = responses + rng_n.normal(0.0, 1.0, responses.shape) * nd_all
+        # Totzeit je Probe aus R_i, I_i (TODO 6) - array-sicher
+        if radii is not None and currents is not None:
+            te_arr = np.atleast_1d(turnoff_exclusion_time(
+                np.asarray(radii, dtype=np.float64),
+                np.asarray(currents, dtype=np.float64))["t_excl"])
+        else:
+            te_arr = 0.0
+        x_raw, mask = _build_inv_features(
+            resp_in, times, radii, currents,
+            noise_dt=nd_all, noise_floor_k=noise_floor_k, dead_time=te_arr,
+            return_mask=True)
+        print(f"  Noise-Augmentation: n_stacks_train={n_stacks_train}, "
+              f"noise_floor_k={noise_floor_k} -> im Mittel "
+              f"{mask.mean() * len(times):.1f}/{len(times)} Kanaele nutzbar")
+    else:
+        x_raw, mask = _build_inv_features(responses, times, radii, currents,
+                                          return_mask=True)
     y_raw = np.log10(np.asarray(models, dtype=np.float64))
     mu_x, std_x = x_raw.mean(axis=0), x_raw.std(axis=0) + 1e-12
     mu_y, std_y = y_raw.mean(axis=0), y_raw.std(axis=0) + 1e-12
     norm_stats = {"mu_x": mu_x, "std_x": std_x, "mu_y": mu_y, "std_y": std_y}
 
-    x_all = torch.FloatTensor((x_raw - mu_x) / std_x).to(device)
+    # Maske auf die normalisierten Features anwenden: ungueltige Kanaele
+    # (Totzeit/Rauschdecke) in den ersten n_time_channels Spalten (log10|dB/dt|)
+    # auf 0 setzen - identisch zu invert_direct bei der Inferenz
+    x_norm = (x_raw - mu_x) / std_x
+    x_norm[:, :n_time_channels][~mask] = 0.0
+    x_all = torch.FloatTensor(x_norm).to(device)
     y_all = torch.FloatTensor((y_raw - mu_y) / std_y).to(device)
     n_total = x_all.shape[0]
 
@@ -925,7 +1009,8 @@ def train_inversion_mlp(responses, models, times, n_model_params,
 
 
 def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
-                  device="cuda", dead_time=0.0, sigma_bounds=(1e-4, 10.0)):
+                  device="cuda", dead_time=0.0, sigma_bounds=(1e-4, 10.0),
+                  n_stacks=1024, noise_floor_k=3.0):
     """Direkte Inversion einer Abklingkurve mit dem trainierten InvNet.
 
     Parameter:
@@ -935,6 +1020,10 @@ def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
         radius, current: Konditionierung (falls trainiert)
         dead_time: Kanaele mit t < dead_time werden ausgeblendet
                    (Eingabe auf 0 gesetzt)
+        n_stacks / noise_floor_k: Rauschdecke - Kanaele mit
+                   |dB/dt| < noise_floor_k * noise_dt(n_stacks) werden
+                   zusaetzlich ausgeblendet (auf 0 gesetzt); identisch zum
+                   Training (train_noise) und zur SimPEG-Inversion
         sigma_bounds: (min, max) S/m - das Ergebnis wird darauf geklemmt
                    (i. d. R. das Trainings-sigma_range; das NN darf nicht
                    ausserhalb seines Trainingsbereichs erfinden)
@@ -944,12 +1033,18 @@ def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
     """
     r_arr = np.array([radius], dtype=np.float64) if radius is not None else None
     c_arr = np.array([current], dtype=np.float64) if current is not None else None
-    x_raw = _build_inv_features(np.asarray(data, dtype=np.float64)[None, :],
-                                times, radii=r_arr, currents=c_arr)
+    d_arr = np.asarray(data, dtype=np.float64)[None, :]
+    nd = (compute_noise_dt(times, n_stacks=n_stacks)
+          if noise_floor_k > 0.0 else None)
+    x_raw, mask = _build_inv_features(
+        d_arr, times, radii=r_arr, currents=c_arr,
+        noise_dt=nd, noise_floor_k=noise_floor_k, dead_time=dead_time,
+        return_mask=True)
     x = (x_raw - inv_norm["mu_x"]) / inv_norm["std_x"]
     n_times = len(times)
-    if dead_time > 0.0:
-        x[0, :n_times][np.asarray(times, dtype=np.float64) < dead_time] = 0.0
+    # Totzeit- + Rauschdecken-Kanaele auf 0 setzen (normalisierter Raum),
+    # identisch zum Training (train_noise)
+    x[0, :n_times][~mask[0]] = 0.0
     inv_model.eval()
     with torch.no_grad():
         with autocast("cuda"):
@@ -960,7 +1055,8 @@ def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
 
 def invert_direct_ensemble(inv_models, inv_norm, data, times, radius=None,
                            current=None, device="cuda", dead_time=0.0,
-                           sigma_bounds=(1e-4, 10.0)):
+                           sigma_bounds=(1e-4, 10.0), n_stacks=1024,
+                           noise_floor_k=3.0):
     """Ensemble-Inversion: K Netze (Liste), je ein Durchlauf (ms-schnell).
 
     Rueckgabe: (median, p16, p84) in S/m - pro Schicht Quantile in log10-sigma.
@@ -968,7 +1064,8 @@ def invert_direct_ensemble(inv_models, inv_norm, data, times, radius=None,
     """
     S = np.stack([invert_direct(mm, inv_norm, data, times, radius=radius,
                                 current=current, device=device,
-                                dead_time=dead_time, sigma_bounds=sigma_bounds)
+                                dead_time=dead_time, sigma_bounds=sigma_bounds,
+                                n_stacks=n_stacks, noise_floor_k=noise_floor_k)
                   for mm in inv_models])
     logS = np.log10(S)
     return (10 ** np.median(logS, axis=0),
@@ -1322,13 +1419,22 @@ def compute_noise_dt(times, n_stacks=32, noise_density_pt=20.0,
     damit die Inversion die Kanalgewichtung daraus ableiten kann.
     sensor_bw_hz=None -> globale Konstante SENSOR_BW_HZ (4000 Hz,
     Geraeteversion mit 4-kHz-Cut-off; Normalversion: 2000 Hz).
+
+    n_stacks als Array (n,) -> vektorisiert: Rueckgabe (n, n_times),
+    eine Zeile je Probe mit eigenem n_stacks (Noise-Augmentation Training).
     """
     if sensor_bw_hz is None:
         sensor_bw_hz = SENSOR_BW_HZ
-    gate = np.asarray(times) / 4.0
+    gate = np.asarray(times, dtype=np.float64) / 4.0
     bw = np.minimum(1.0 / (2.0 * gate), sensor_bw_hz)
-    sigma_b = (noise_density_pt * 1e-12) * np.sqrt(bw) / np.sqrt(n_stacks)
-    return sigma_b / gate
+    ns = np.asarray(n_stacks, dtype=np.float64)
+    if ns.ndim == 0:
+        sigma_b = (noise_density_pt * 1e-12) * np.sqrt(bw) / np.sqrt(ns)
+        return sigma_b / gate
+    # vektorisiert ueber Proben: n_stacks (n,) -> (n, n_times)
+    sigma_b = ((noise_density_pt * 1e-12) * np.sqrt(bw)[None, :]
+               / np.sqrt(ns)[:, None])
+    return sigma_b / gate[None, :]
 
 
 # =============================================================================
@@ -1349,12 +1455,15 @@ def compute_noise_dt(times, n_stacks=32, noise_density_pt=20.0,
 
 def invert_simpeg_1d(thicknesses, times, observed_data,
                      radius=20.0, current=5.0, noise_dt=None,
-                     noise=True, max_iter=50, dead_time=0.0):
+                     noise=True, max_iter=50, dead_time=0.0,
+                     noise_floor_k=3.0):
     """Klassische SimPEG-Inversion einer 1D-TDEM-Sondung.
 
     dead_time: Kanaele mit t < dead_time bekommen Gewicht 0 im Misfit
     (std -> 1e30), identisch zur Totzeit-Maske des Inversions-NN -
     damit SimPEG und NN auf GENAU denselben Daten/Annahmen invertieren.
+    noise_floor_k: zusaetzlich Kanaele mit |dB/dt| < k*noise_dt bekommen
+    Gewicht 0 (std -> 1e30) - identisch zum Noise-Floor-Cut des NN.
 
     Wird von der Referenz-Inversion UND dem Profil-Test verwendet
     (identische Einstellungen, damit beide vergleichbar bleiben).
@@ -1392,6 +1501,11 @@ def invert_simpeg_1d(thicknesses, times, observed_data,
     if dead_time and dead_time > 0.0:
         # Totzeit-Kanaele maskieren (Gewicht 0), wie beim Inversions-NN
         std = np.where(np.asarray(times) >= dead_time, std, 1e30)
+    if noise_floor_k > 0.0 and noise_dt is not None:
+        # Rauschdecke: Kanaele unter k*noise_dt maskieren (Gewicht 0),
+        # identisch zum Noise-Floor-Cut des Inversions-NN
+        nd = np.asarray(noise_dt, dtype=np.float64)
+        std = np.where(np.abs(observed_data) >= noise_floor_k * nd, std, 1e30)
     data_obj = sp_data.Data(survey, dobs=observed_data, standard_deviation=std)
     # Tikhonov/Smoothness auf log-Sigma; echtes 1D-TensorMesh aus den
     # Schichtdicken (+ zusaetzliche unterste Zelle fuer den Halbraum)
@@ -1451,7 +1565,8 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
                        key,
                        cache_file=os.path.join("tdem_results",
                                                 "simpeg_inv_cache.json"),
-                       noise_dt=None, noise=True, max_iter=50, dead_time=0.0):
+                       noise_dt=None, noise=True, max_iter=50, dead_time=0.0,
+                       noise_floor_k=3.0):
     """SimPEG-Inversion mit JSON-Cache. Vor dem Lauf wird geprueft, ob fuer
     `key` schon ein Ergebnis vorliegt (dann KEIN SimPEG-Lauf); sonst wird
     invertiert und das Ergebnis gespeichert."""
@@ -1459,7 +1574,8 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
     params = {"radius": float(radius), "current": float(current),
               "max_iter": int(max_iter), "noise": bool(noise),
               "noise_dt_present": noise_dt is not None,
-              "dead_time": float(dead_time)}
+              "dead_time": float(dead_time),
+              "noise_floor_k": float(noise_floor_k)}
     hit = cache.get(key)
     if (hit is not None and hit.get("simpeg_model") is not None
             and hit.get("params") == params):
@@ -1470,7 +1586,8 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
               f"-> wird neu gerechnet")
     model, dpred = invert_simpeg_1d(
         thicknesses, times, observed_data, radius=radius, current=current,
-        noise_dt=noise_dt, noise=noise, max_iter=max_iter, dead_time=dead_time)
+        noise_dt=noise_dt, noise=noise, max_iter=max_iter, dead_time=dead_time,
+        noise_floor_k=noise_floor_k)
     cache[key] = {
         "params": params,
         "simpeg_model": None if model is None else model.tolist(),
@@ -1491,7 +1608,8 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
                             n_reference_models=3, seed_start=100,
                             n_stacks=1024, noise=True, dead_time=0.0,
                             max_iter_simpeg=50, output_file=None, plot=True,
-                            special_geoms=((80.0, 10.0), (10.0, 2.0))):
+                            special_geoms=((80.0, 10.0), (10.0, 2.0)),
+                            noise_floor_k=3.0):
     """Referenz-Vergleich: klassische SimPEG-Inversion vs. Inversions-NN.
 
     Fuer n_reference_models Testmodelle (erste Haelfte Floez, zweite Haelfte
@@ -1521,6 +1639,7 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
                "radius_m": radius, "current_A": current,
                "geometries": geoms,
                "n_stacks": n_stacks, "noise": noise, "dead_time_s": dead_time,
+               "noise_floor_k": noise_floor_k,
                "models": []}
     for k in range(n_reference_models):
         seed = seed_start + k
@@ -1547,16 +1666,16 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
         #    Ergebnis-Cache: vor dem Lauf pruefen, ob schon gerechnet
         skey = (f"ref:seed{seed}:r{r_k:.3f}:i{c_k:.3f}"
                 f":mi{max_iter_simpeg}:n{int(noise)}:st{n_stacks}"
-                f":te{te_k:.3e}")
+                f":te{te_k:.3e}:nk{noise_floor_k:.1f}")
         simpeg_model, _ = simpeg_inv_cached(
             thicknesses, times, observed_data, r_k, c_k, skey,
             noise_dt=noise_dt, noise=noise, max_iter=max_iter_simpeg,
-            dead_time=te_k)
+            dead_time=te_k, noise_floor_k=noise_floor_k)
         # 2) Inversions-NN (Ensemble: Median + p16/p84, K Durchlaeufe a ~ms)
         nn_model, nn_p16, nn_p84 = invert_direct_ensemble(
             inv_list, inv_norm_stats, observed_data, times,
             radius=r_k, current=c_k, device=device,
-            dead_time=te_k)
+            dead_time=te_k, n_stacks=n_stacks, noise_floor_k=noise_floor_k)
         t_el = time.time() - t0
 
         def _med_factor(sol):
@@ -1614,6 +1733,7 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
                      "current_A": current, "geometries": geoms,
                      "n_stacks": n_stacks,
                      "noise": noise, "dead_time_s": dead_time,
+                     "noise_floor_k": noise_floor_k,
                      "max_iter_simpeg": max_iter_simpeg,
                      "median_nn_factor": summary.get("median_nn_factor"),
                      "median_simpeg_factor": summary.get("median_simpeg_factor")},
@@ -1753,7 +1873,8 @@ def run_speed_benchmark(inv_model, inv_norm_stats, thicknesses, times,
         t_fwd_sp = time.time() - t0
         t0 = time.time()
         invert_simpeg_1d(thicknesses, times, d, radius=radius, current=current,
-                         noise=False, max_iter=max_iter_simpeg)
+                         noise=False, max_iter=max_iter_simpeg,
+                         dead_time=dead_time)
         t_inv_sp = time.time() - t0
         t0 = time.time()
         _ = invert_direct(inv_model, inv_norm_stats, d, times,
@@ -1799,7 +1920,9 @@ def run_pipeline(device="cuda"):
       Phase 1: SimPEG generiert die Trainingsdaten (Zufalls-Untergruende
                -> dB/dt-Kurven, multi-core, JSON-Cache vermeidet Neu-Rechnung)
       Phase 2: Inversions-NN trainieren: dB/dt (+log10 t, log10 R, log10 I)
-               -> log10(sigma); 60/20/20 Split, Hold-out-Test-RMSE
+               -> log10(sigma); 60/20/20 Split, Hold-out-Test-RMSE;
+               optional Noise-Augmentation + Noise-Floor-Cut (train_noise,
+               noise_floor_k) - Maske in Training UND Inferenz identisch
       Phase 3: Benchmark auf kanonischen Modellen (Halbraum, 2-Schicht,
                tiefes Floez): SimPEG-Forward -> NN-Inversion -> Vergleich
                mit dem wahren Modell; optional Rauschen; optional SimPEG-
@@ -1873,7 +1996,9 @@ def run_pipeline(device="cuda"):
     #  sie aus dem JSON-Cache geladen wurden, liegt hier keine .npz vor)
     n_ens = int(cfg.get("n_ensemble", 1))
     print(f"\n--- Phase 2: Inversions-NN-Training ({cfg['epochs']} Epochen, "
-          f"Ensemble K={n_ens}) ---")
+          f"Ensemble K={n_ens}"
+          + (", train_noise=True (Noise-Augmentation + Floor-Cut)"
+             if cfg.get("train_noise", False) else "") + ") ---")
     n_model_params = models.shape[1]
     n_time_channels = len(times)
 
@@ -1897,6 +2022,9 @@ def run_pipeline(device="cuda"):
             radii=radii, currents=currents,   # konditioniert, falls vorhanden
             seed=cfg.get("seed", 42),
             split=tuple(cfg.get("split", (0.6, 0.2, 0.2))),
+            train_noise=cfg.get("train_noise", False),
+            n_stacks_train=cfg.get("n_stacks_train", cfg.get("n_stacks", 1024)),
+            noise_floor_k=cfg.get("noise_floor_k", 3.0),
             checkpoint_file=os.path.join(
                 run_dir, f"tdem_inversion_checkpoint_ens{k}.pth"),
         )
@@ -1970,13 +2098,34 @@ def run_pipeline(device="cuda"):
 
     benchmark = []
     n_stacks_b = cfg.get("n_stacks", 1024)
-    for name, true_model in test_models:
+    nfk = float(cfg.get("noise_floor_k", 3.0))
+    nd_b = compute_noise_dt(times, n_stacks=n_stacks_b)
+    for mi, (name, true_model) in enumerate(test_models):
         field_data = run_1d_tdem_forward(
             thicknesses, true_model, times,
             src_location, rx_location,
             radius=radius_test, current=current_test,
         )
         simpeg_data = field_data.copy()  # unverrauscht fuer Plots
+        if mi == 0:
+            # nutzbares Fenster (Totzeit + Rauschdecke) am 1. Modell loggen
+            _, mw = _build_inv_features(
+                field_data[None, :], times,
+                radii=np.array([radius_test]),
+                currents=np.array([current_test]),
+                noise_dt=nd_b, noise_floor_k=nfk,
+                dead_time=t_off["t_excl"], return_mask=True)
+            use = mw[0]
+            if use.any():
+                print(f"Nutzbares Fenster (R={radius_test} m, I={current_test} A, "
+                      f"n_stacks={n_stacks_b}, k={nfk:g}): "
+                      f"{int(use.sum())}/{len(times)} Kanaele, "
+                      f"t = {times[use][0]*1e6:.1f} us .. "
+                      f"{times[use][-1]*1e3:.2f} ms "
+                      f"(maskiert: Totzeit t<{t_off['t_excl']*1e6:.1f} us und "
+                      f"Rauschdecke |dB/dt|<{nfk:g}*noise_dt)")
+            else:
+                print("Nutzbares Fenster: KEIN Kanal oberhalb Totzeit+Rauschdecke!")
         # NN-Inversion (Ensemble: Median + p16/p84) auf dem sauberen
         # SimPEG-Forward (reiner Modellfehler)
         nn_model, nn_p16, nn_p84 = invert_direct_ensemble(
@@ -1984,6 +2133,7 @@ def run_pipeline(device="cuda"):
             radius=radius_test, current=current_test,
             device=device, dead_time=t_off["t_excl"],
             sigma_bounds=tuple(cfg["sigma_range"]),
+            n_stacks=n_stacks_b, noise_floor_k=nfk,
         )
         # zusaetzlich verrauschte Variante (Feldrealitaet, geseeded)
         nn_model_noisy = None
@@ -1997,6 +2147,7 @@ def run_pipeline(device="cuda"):
                 radius=radius_test, current=current_test,
                 device=device, dead_time=t_off["t_excl"],
                 sigma_bounds=tuple(cfg["sigma_range"]),
+                n_stacks=n_stacks_b, noise_floor_k=nfk,
             )
         # SimPEG-Referenz auf der Feld-Kurve (ggf. verrauscht)
         simpeg_model = None
@@ -2004,14 +2155,15 @@ def run_pipeline(device="cuda"):
             skey = (f"bench:{name}:r{radius_test:.3f}:i{current_test:.3f}"
                     f":mi{cfg.get('max_iter_simpeg', 150)}"
                     f":noise{int(field_data_noisy is not None)}"
-                    f":te{t_off['t_excl']:.3e}")
+                    f":te{t_off['t_excl']:.3e}:nk{nfk:.1f}")
             simpeg_model, _ = simpeg_inv_cached(
                 thicknesses, times,
                 field_data_noisy if field_data_noisy is not None
                 else field_data,
                 radius_test, current_test, skey,
                 noise=False, max_iter=cfg.get("max_iter_simpeg", 150),
-                dead_time=t_off["t_excl"])
+                dead_time=t_off["t_excl"], noise_dt=nd_b,
+                noise_floor_k=nfk)
         entry = {
             "name": name,
             "true_model": true_model.tolist(),
@@ -2113,7 +2265,9 @@ def run_pipeline(device="cuda"):
             "Zeitkanaele": f"{len(times)} log., {times[0]*1e6:.1f} us bis "
                            f"{times[-1]*1e3:.2f} ms",
             "Rauschen": f"benchmark_noise={cfg.get('benchmark_noise')}, "
-                        f"n_stacks={cfg.get('n_stacks')} (FGM3D/75, 20 pT/sqrt(Hz))",
+                        f"n_stacks={cfg.get('n_stacks')}, "
+                        f"noise_floor_k={cfg.get('noise_floor_k')} "
+                        f"(FGM3D/75, 20 pT/sqrt(Hz))",
             "Seed/Split": f"seed={cfg.get('seed')}, split={cfg.get('split')}",
             "Testmodell": "tiefes Floez "
                           f"z_top={cfg.get('test_floez_z_top')} m, "
@@ -2153,6 +2307,8 @@ def run_pipeline(device="cuda"):
             output_file=os.path.join(run_dir, "reference_inversion.json"),
             n_reference_models=cfg.get("n_reference_models", 3),
             max_iter_simpeg=cfg.get("max_iter_simpeg", 150),
+            n_stacks=cfg.get("n_stacks", 1024),
+            noise_floor_k=cfg.get("noise_floor_k", 3.0),
             dead_time=t_off["t_excl"],
             plot=True,
         )
