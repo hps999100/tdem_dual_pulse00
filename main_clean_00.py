@@ -837,7 +837,7 @@ def train_inversion_mlp(responses, models, times, n_model_params,
 
 
 def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
-                  device="cuda", dead_time=0.0):
+                  device="cuda", dead_time=0.0, sigma_bounds=(1e-3, 10.0)):
     """Direkte Inversion einer Abklingkurve mit dem trainierten InvNet.
 
     Parameter:
@@ -847,6 +847,9 @@ def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
         radius, current: Konditionierung (falls trainiert)
         dead_time: Kanaele mit t < dead_time werden ausgeblendet
                    (Eingabe auf 0 gesetzt)
+        sigma_bounds: (min, max) S/m - das Ergebnis wird darauf geklemmt
+                   (i. d. R. das Trainings-sigma_range; das NN darf nicht
+                   ausserhalb seines Trainingsbereichs erfinden)
 
     Rueckgabe:
         sigma-Modell (n_layer,) in S/m
@@ -864,7 +867,7 @@ def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
         with autocast("cuda"):
             y = inv_model(torch.FloatTensor(x).to(device))
     sigma_log = y.cpu().numpy()[0] * inv_norm["std_y"] + inv_norm["mu_y"]
-    return 10 ** sigma_log
+    return np.clip(10 ** sigma_log, sigma_bounds[0], sigma_bounds[1])
 
 
 # =============================================================================
