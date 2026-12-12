@@ -15,6 +15,16 @@
 #    Totzeit-Kanaele (t < t_excl) dabei maskieren.
 #    Bei vielen Stationen: Batch-Variante von invert_direct (alle Kurven
 #    als Matrix in EINEN GPU-Durchlauf) statt einzeln pro Station.
+# 4. Darstellung/Umgang mit Unsicherheit (Rauschen/Konfidenz):
+#    - Daten-Unsicherheit ist analytisch bekannt (compute_noise_dt) ->
+#      Fehlerbalken im Daten-Plot, im JSON reporten
+#    - Modell-Unsicherheit via MC-Dropout (Dropout schon im Netz): T Stochastik-
+#      Passen bei invert_direct, pro Schicht Quantile p16/p50/p84 in log10 sigma
+#      -> Konfidenzband im Tiefenprofil + JSON-Export; optional Ensemble
+#      (K Netze, versch. seeds) statt MC-Dropout
+#    - optional Noise-Augmentation im Training (train_noise + n_stacks_train,
+#      on-the-fly geseeded auf die SimPEG-Kurven) -> NN lernt verrauschte
+#      Feldkurven; Benchmark clean vs. verrauscht zeigt den Effekt
 # =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
