@@ -1,0 +1,596 @@
+# -*- coding: utf-8 -*-
+"""main_FFNN_00.py - FFNN: exakter SimPEG-1D-Forward als torch-Funktion (GPU,
+autograd-faehig) + iterative Inversion als NN-Schleife durch das FF.
+
+Idee (best of both worlds):
+  - Forward: KEIN Forward-NN noetig. Der SimPEG-1D-TDEM-Forward ist semi-
+    analytisch (geschlossene Schicht-Rekursion rTE + Hankel-DLF + CosSin-
+    Zeitfilter). Der modellabhaengige Teil (rTE-Rekursion aus geoana) wird 1:1
+    nach torch portiert (komplexe Operationen, autograd-faehig, GPU). Alle
+    Konstanten (Hankel-Filter j0/j1, Geometrie C0s/C1s/W, Zeitmatrix As,
+    Frequenzen, lambdas) werden einmal pro Geometrie aus einer instanziierten
+    SimPEG-Simulation gezogen und als torch-Tensoren auf die GPU gelegt.
+  - Inversion: Adam-Schleife durch das torch-FF (log10-sigma als Parameter,
+    Projektion auf sigma_bounds), Multi-Start als EIN GPU-Batch (alle Starts
+    parallel), gewichteter log-Misfit (SNR^2-Gewichtung aus compute_noise_dt,
+    Totzeit- + Rauschdecken-Maske wie im one-pass NN), Tikhonov-Reg.
+    Optionaler Warm-Start aus dem one-pass Inversions-NN (invert_direct).
+  - Validierung: torch-FF vs SimPEG-dpred auf Zufallsmodellen (assert < 1e-6),
+    dann Benchmark: direktes NN vs FFNN(kalt) vs FFNN(warm) vs SimPEG-Ref.
+
+Aufruf:  python main_FFNN_00.py   (aus dem Repo-Ordner; Caches sind CWD-relativ)
+"""
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+
+# main_clean_00 muss aus DEM Repo kommen (sonst evtl. alte Kopie aus einem
+# anderen Ordner). Entweder REPO_DIR setzen oder Skript im Repo-Ordner starten.
+REPO_DIR = None  # z. B. r"C:\Users\tonih\github\tdem_dual_pulse00"
+if REPO_DIR:
+    sys.path.insert(0, REPO_DIR)
+else:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import main_clean_00 as m
+
+print(f"main_clean_00 geladen von: {m.__file__}")
+for _fn in ("run_1d_tdem_forward", "generate_training_data_1d",
+            "train_inversion_mlp", "invert_direct", "compute_noise_dt",
+            "turnoff_exclusion_time", "training_cache_name",
+            "make_fixed_layer_mesh", "_build_inv_features",
+            "simpeg_inv_cached", "add_receiver_noise", "make_deep_floez_model",
+            "_model_to_depth_profile", "make_run_dir",
+            "generate_random_1d_model"):
+    if not hasattr(m, _fn):
+        raise SystemExit(
+            f"main_clean_00 ist veraltet ({m.__file__} hat kein '{_fn}'). "
+            f"Bitte git pull und aus dem Repo-Ordner starten.")
+
+
+# =============================================================================
+# HAUPT-EINSTELLUNGEN (alle wichtigen Schalter an einer Stelle)
+# =============================================================================
+DEV_MODE = True   # True = DEV_CONFIG (Schnelltest), False = FULL_CONFIG
+
+DEV_CONFIG = {
+    # Phase 0/1: Raster + Trainingsdaten (Cache aus main_clean_00 wird wiederverwendet)
+    "z_multiplier": 1.5, "first_layer": 1.0, "z_max": 258.0, "n_layer": 13,
+    "n_times": 25,
+    "n_samples": 500, "seed": 42, "split": (0.6, 0.2, 0.2),
+    "sigma_range": (1e-4, 10.0),
+    "radius": (10.0, 100.0), "current": (1.0, 20.0), "n_workers": None,
+    "radius_test": 50.0, "current_test": 5.0,
+    # Phase 2: one-pass Inversions-NN (nur fuer Warm-Start, 1 Mitglied)
+    "inv_hidden_dims": [128, 128, 128, 128],
+    "epochs": 250, "batch_size": 256, "lr": 1e-3,
+    "train_noise": True, "n_stacks_train": (256.0, 4096.0),
+    # Phase 3/4: FFNN-Schleife
+    "noise_floor_k": 3.0, "n_stacks": 1024,
+    "n_starts": 8,            # Multi-Starts (parallel als ein GPU-Batch)
+    "n_iter": 300,           # Adam-Schritte durch das torch-FF
+    "inv_lr": 0.05,          # Lernrate im log10-sigma-Raum
+    "reg_alpha_x": 0.5,       # Glaettung (log10-sigma-Differenzen)
+    "reg_alpha_s": 0.01,     # Referenzmodell (log10 1e-2 = -2)
+    "w_clip": 1e4,           # SNR^2-Gewichtung gedeckelt
+    "n_check_forward": 5,     # Validierung torch-FF vs SimPEG
+    # Benchmark
+    "benchmark_noise": True,
+    "klassische_inversion": True, "max_iter_simpeg": 150,
+    "test_floez_z_top": 60.0, "test_floez_thickness": 1.0,
+    "test_floez_sigma": 1.0, "test_floez_sigma_bg": 0.01,
+}
+
+FULL_CONFIG = {
+    "z_multiplier": 1.5, "first_layer": 1.0, "z_max": 258.0, "n_layer": 13,
+    "n_times": 25,
+    "n_samples": 500000, "seed": 42, "split": (0.6, 0.2, 0.2),
+    "sigma_range": (1e-4, 10.0),
+    "radius": (10.0, 100.0), "current": (1.0, 20.0), "n_workers": None,
+    "radius_test": 20.0, "current_test": 5.0,
+    "inv_hidden_dims": [128] * 8,
+    "epochs": 300, "batch_size": 2048, "lr": 2e-3,
+    "train_noise": True, "n_stacks_train": (256.0, 4096.0),
+    "noise_floor_k": 3.0, "n_stacks": 1024,
+    "n_starts": 16, "n_iter": 300, "inv_lr": 0.05,
+    "reg_alpha_x": 0.5, "reg_alpha_s": 0.01, "w_clip": 1e4,
+    "n_check_forward": 5,
+    "benchmark_noise": True,
+    "klassische_inversion": True, "max_iter_simpeg": 150,
+    "test_floez_z_top": 60.0, "test_floez_thickness": 1.0,
+    "test_floez_sigma": 1.0, "test_floez_sigma_bg": 0.01,
+}
+
+CONFIG = DEV_CONFIG if DEV_MODE else FULL_CONFIG
+
+LN10 = float(np.log(10.0))
+
+
+# =============================================================================
+# Exakter SimPEG-1D-Forward als torch-Funktion (GPU + autograd)
+# =============================================================================
+def build_simpeg_sim(thicknesses, times, src_location, rx_location,
+                     radius, current):
+    """ Baut die SimPEG-Simulation exakt wie m.run_1d_tdem_forward, gibt
+    aber das sim-Objekt zurueck (zum Auslesen der Filter-Konstanten). """
+    waveform = m.tdem.sources.StepOffWaveform(off_time=0.0)
+    rx_list = [m.tdem.receivers.PointMagneticFluxTimeDerivative(
+        rx_location, times, orientation="z")]
+    src_list = [m.tdem.sources.CircularLoop(
+        receiver_list=rx_list, location=src_location, waveform=waveform,
+        radius=radius, current=current)]
+    survey = m.tdem.Survey(src_list)
+    # IdentityMap wie in m.run_1d_tdem_forward: Modell = sigma direkt (linear).
+    # (Die extrahierten Konstanten haengen sowieso nur von Geometrie/Filtern ab;
+    #  im torch-FF rechnen wir sig = exp(m_ln) = 10**log10(sigma).)
+    sim = m.tdem.Simulation1DLayered(
+        survey=survey, thicknesses=thicknesses,
+        sigmaMap=m.maps.IdentityMap(nP=len(thicknesses) + 1))
+    return sim
+
+
+def extract_forward_constants(sim, device):
+    """ Zieht alle Konstanten des 1D-Forwards aus der SimPEG-Simulation und
+    legt sie als torch-Tensoren auf `device`. Danach ist der Forward nur noch
+    die rTE-Rekursion (modellabhaengig) + Matmuls mit diesen Konstanten."""
+    sim._compute_coefficients()  # baut _frequencies, _As, _lambs, _C0s, ...
+    C = {
+        "freqs": torch.as_tensor(np.asarray(sim._frequencies),
+                                 dtype=torch.float64, device=device),
+        "lambs": torch.as_tensor(np.asarray(sim._unique_lambs),
+                                 dtype=torch.float64, device=device),
+        "inv_lambs": torch.as_tensor(
+            np.asarray(sim._inv_lambs).ravel(), dtype=torch.long, device=device),
+        # komplex, damit die Matmuls mit rTE ohne dtype-Fehler laufen
+        "C0s": torch.as_tensor(np.asarray(sim._C0s),
+                              dtype=torch.complex128, device=device),
+        "C1s": torch.as_tensor(np.asarray(sim._C1s),
+                              dtype=torch.complex128, device=device),
+        "j0": torch.as_tensor(np.asarray(sim._fhtfilt.j0),
+                             dtype=torch.complex128, device=device),
+        "j1": torch.as_tensor(np.asarray(sim._fhtfilt.j1),
+                             dtype=torch.complex128, device=device),
+        "W": torch.as_tensor(np.asarray(sim._W.toarray()),
+                             dtype=torch.complex128, device=device),
+        "As": torch.as_tensor(np.asarray(sim._As[0]),
+                              dtype=torch.float64, device=device),
+        "thicknesses": torch.as_tensor(np.asarray(sim.thicknesses),
+                                      dtype=torch.float64, device=device),
+        "mu0": float(m.MU_0),
+    }
+    C["omega"] = 2.0 * np.pi * C["freqs"]
+    return C
+
+
+def rTE_forward_torch(m_ln, C):
+    """ Port von geoana.kernels._rTE_forward nach torch, vektorisiert ueber Batch.
+
+    m_ln: (B, n_layer) natürlicher Logarithmus von sigma (SimPEG-Modellraum,
+        ExpMap). Rueckgabe rTE: (B, n_freq, n_ul) complex128.
+    Frequenz-Chunking begrenzt den Speicher ((B, n_layer, cf, n_ul) complex).
+    """
+    B, n_layer = m_ln.shape
+    n_freq = C["freqs"].shape[0]
+    n_ul = C["lambs"].shape[0]
+    sig = torch.exp(m_ln)                              # (B, n_layer) real
+    omega, mu0, l2, th = C["omega"], C["mu0"], C["lambs"] ** 2, C["thicknesses"]
+    chunk = max(1, min(n_freq, int(1.5e8 // max(1.0, B * n_layer * n_ul * 16.0))))
+    parts = []
+    for s in range(0, n_freq, chunk):
+        w = omega[s:s + chunk]                          # (cf,)
+        cf = w.shape[0]
+        sig_c = sig[:, :, None].expand(B, n_layer, cf).to(torch.complex128)
+        k2 = -1j * w[None, None, :] * mu0 * sig_c        # (B, n_layer, cf)
+        u = torch.sqrt(l2[None, None, None, :] - k2[:, :, :, None])
+        Y = u / (1j * w * mu0)[None, None, :, None]     # (B, n_layer, cf, n_ul)
+        tanh_ = torch.tanh(u[:, :-1] * th[None, :, None, None])
+        Yh = Y[:, -1]                                   # (B, cf, n_ul)
+        for k in range(n_layer - 2, -1, -1):
+            Yk, tk = Y[:, k], tanh_[:, k]
+            Yh = Yk * (Yh + Yk * tk) / (Yk + Yh * tk)
+        Y0 = C["lambs"][None, :] / (1j * w * mu0)[:, None]   # (cf, n_ul)
+        parts.append((Y0[None] - Yh) / (Y0[None] + Yh))        # (B, cf, n_ul)
+    return torch.cat(parts, dim=1)                      # (B, n_freq, n_ul)
+
+
+def ff_forward_torch(m_ln, C):
+    """ Kompletter SimPEG-1D-TDEM-Forward in torch (identische Filter/Konstanten).
+
+    m_ln: (B, n_layer) ln(sigma). Rueckgabe: dB/dt (B, n_times) real, autograd-
+    faehig bzgl. m_ln. Entspricht sim.fields()/dpred() fuer Zentralschleife.
+    """
+    rTE = rTE_forward_torch(m_ln, C)                       # (B, n_freq, n_ul)
+    rTEf = rTE[:, :, None, C["inv_lambs"]]                 # (B, n_freq, 1, n_b)
+    v = (C["C0s"] * rTEf) @ C["j0"] + (C["C1s"] * rTEf) @ C["j1"]
+    v = v @ C["W"].T                                       # (B, n_freq, 1)
+    return torch.einsum("tj,bf->bt", C["As"], v[..., 0].real)  # (B, n_times)
+
+
+def validate_forward(C, thicknesses, times, src_location, rx_location,
+                     radius, current, n_check=5, seed=1, device="cuda"):
+    """ Vergleicht den torch-FF mit SimPEG-dpred auf n_check Zufallsmodellen.
+    Liefert max. relativen Fehler; assert < 1e-6 (gleiche Filter -> praktisch exakt).
+    """
+    np.random.seed(seed)
+    worst = 0.0
+    for i in range(n_check):
+        mod = m.generate_random_1d_model(len(thicknesses) + 1, (1e-4, 10.0))
+        d_sp = m.run_1d_tdem_forward(thicknesses, mod, times, src_location,
+                                    rx_location, radius=radius, current=current)
+        m_ln = torch.log(torch.as_tensor(mod, dtype=torch.float64,
+                                         device=device)).unsqueeze(0)
+        with torch.no_grad():
+            d_ff = ff_forward_torch(m_ln, C).cpu().numpy()[0]
+        scale = np.maximum(np.abs(d_sp).max(), 1e-300)
+        rel = np.max(np.abs(d_ff - d_sp)[np.abs(d_sp) > 1e-14 * scale]
+                     / np.abs(d_sp)[np.abs(d_sp) > 1e-14 * scale])
+        worst = max(worst, float(rel))
+    print(f"FF-Validierung: torch-FF vs SimPEG, max rel. Fehler = {worst:.3e} "
+          f"({n_check} Modelle, R={radius} m, I={current} A)")
+    assert worst < 1e-6, (f"torch-FF weicht von SimPEG ab (rel={worst:.3e}) - "
+                           f"Port/Filters stimmen nicht ueberein!")
+    return worst
+
+
+# =============================================================================
+# FFNN-Inversion: Adam-Schleife durch das torch-FF, Multi-Start als GPU-Batch
+# =============================================================================
+def invert_ffnn(C, data, times, radius, current, device,
+                dead_time=0.0, n_stacks=1024, noise_floor_k=3.0,
+                sigma_bounds=(1e-4, 10.0), n_starts=8, n_iter=300, lr=0.05,
+                reg_alpha_x=0.5, reg_alpha_s=0.01, w_clip=1e4,
+                m0_warm=None, seed=42, m_ref_log10=-2.0):
+    """ Iterative Inversion durch das exakte torch-FF (GPU, autograd).
+
+    Parameter mv = log10(sigma) je Schicht, (n_starts, n_layer), alle Starts
+    laufen parallel in EINEM Batch. Misfit im log10|dB/dt|-Raum, gewichtet mit
+    SNR^2 = (|dobs|/noise_dt)^2 (gedeckelt), Totzeit- + Rauschdecken-Kanaele
+    maskiert (Gewicht 0) - identisch zu invert_direct/SimPEG. Projektion auf
+    sigma_bounds nach jedem Schritt. Tikhonov: alpha_s*(m-m_ref)^2 +
+    alpha_x*Glaettung. m0_warm: Startwert fuer Start 0 (z. B. one-pass NN).
+
+    Rueckgabe: dict mit sigma_best (n_layer,), sigma_all (n_starts, n_layer),
+    p16/p84 (aus den Starts, log10-Quantile), hist (Datenmisfit je Iteration),
+    loss_starts (finaler Datenmisfit je Start), runtime_s.
+    """
+    times = np.asarray(times, dtype=np.float64)
+    data = np.asarray(data, dtype=np.float64)
+    n_layer = C["thicknesses"].shape[0] + 1
+    nd = m.compute_noise_dt(times, n_stacks=n_stacks)
+    _, mask = m._build_inv_features(
+        data[None, :], times, radii=np.array([radius]),
+        currents=np.array([current]), noise_dt=nd, noise_floor_k=noise_floor_k,
+        dead_time=dead_time, return_mask=True)
+    mask = mask[0]
+    snr2 = (np.abs(data) / np.maximum(nd, 1e-300)) ** 2
+    w = np.where(mask, np.minimum(snr2, w_clip), 0.0)
+    if w[mask].size and w[mask].mean() > 0:
+        w = w / w[mask].mean()
+    w_t = torch.as_tensor(w, dtype=torch.float64, device=device)
+    dobs_t = torch.as_tensor(np.log10(np.abs(data) + 1e-300),
+                            dtype=torch.float64, device=device)
+    m_ref = torch.as_tensor(m_ref_log10, dtype=torch.float64, device=device)
+
+    # Multi-Start: Start 0 = warm (falls gegeben), Rest = warm + Rauschen bzw. log-uniform
+    rng = np.random.default_rng(seed)
+    lo, hi = np.log10(sigma_bounds[0]), np.log10(sigma_bounds[1])
+    init = rng.uniform(lo, hi, size=(n_starts, n_layer))
+    if m0_warm is not None:
+        m0 = np.clip(np.log10(np.asarray(m0_warm, dtype=np.float64)), lo, hi)
+        init[0] = m0
+        n_jit = max(1, n_starts // 2)
+        init[1:n_jit] = np.clip(m0[None, :] + rng.normal(0.0, 0.3, (n_jit - 1, n_layer)), lo, hi)
+    mv = torch.as_tensor(init, dtype=torch.float64, device=device,
+                         requires_grad=True)
+
+    opt = torch.optim.Adam([mv], lr=lr)
+    hist, loss_starts = [], None
+    t0 = time.time()
+    for it in range(n_iter):
+        opt.zero_grad()
+        dpred = ff_forward_torch(mv * LN10, C)             # ln(sigma) -> FF
+        res = torch.log10(dpred.abs() + 1e-300) - dobs_t  # (B, n_times)
+        loss_d = (w_t * res ** 2).sum() / w_t.sum().clamp_min(1e-30)
+        loss_r = (reg_alpha_s * (mv - m_ref) ** 2).mean() \
+            + reg_alpha_x * (torch.diff(mv, dim=1) ** 2).mean()
+        loss = loss_d + loss_r
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            mv.clamp_(lo, hi)
+        hist.append(float(loss_d.detach().cpu()))
+        if (it + 1) % 50 == 0 or it == 0:
+            print(f"    FFNN iter {it+1}/{n_iter}: Datenmisfit(log)={hist[-1]:.4f}")
+    runtime = time.time() - t0
+    with torch.no_grad():
+        dpred = ff_forward_torch(mv * LN10, C)
+        res = torch.log10(dpred.abs() + 1e-300) - dobs_t
+        loss_starts = ((w_t * res ** 2).sum(dim=1)
+                       / w_t.sum().clamp_min(1e-30)).cpu().numpy()
+    best = int(np.argmin(loss_starts))
+    m_all = mv.detach().cpu().numpy()
+    log_all = m_all  # log10 sigma
+    return {
+        "sigma_best": 10.0 ** m_all[best],
+        "sigma_all": 10.0 ** m_all,
+        "p16": 10.0 ** np.percentile(log_all, 16, axis=0),
+        "p84": 10.0 ** np.percentile(log_all, 84, axis=0),
+        "best_start": best,
+        "loss_starts": loss_starts.tolist(),
+        "hist": hist,
+        "runtime_s": runtime,
+        "n_usable_channels": int(mask.sum()),
+    }
+
+
+# =============================================================================
+# Benchmark + Hauptlauf
+# =============================================================================
+def _med_factor(sol, ref):
+    return float(10 ** np.median(np.abs(np.log10(sol) - np.log10(ref))))
+
+
+def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
+                  src_location, rx_location, radius_test, current_test,
+                  device, run_dir):
+    """ Kanonische Modelle (Halbraum, 2-Schicht, Floez): SimPEG-Forward + Rauschen,
+    dann invertieren: one-pass NN, FFNN kalt, FFNN warm (Start aus NN), SimPEG-Ref.
+    """
+    n_layer = len(thicknesses) + 1
+    t_off = m.turnoff_exclusion_time(radius_test, current_test)
+    te = float(t_off["t_excl"])
+    n_stacks = cfg["n_stacks"]
+    nfk = float(cfg["noise_floor_k"])
+    nd = m.compute_noise_dt(times, n_stacks=n_stacks)
+    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
+    two_layer = np.full(n_layer, 0.01)
+    two_layer[int(np.searchsorted(zb, 20.0)):] = 0.1
+    floez = m.make_deep_floez_model(
+        thicknesses, z_top_m=cfg["test_floez_z_top"],
+        thickness_m=cfg["test_floez_thickness"],
+        sigma_zone=cfg["test_floez_sigma"],
+        sigma_background=cfg["test_floez_sigma_bg"])
+    test_models = [
+        ("Halbraum 0.01 S/m", np.full(n_layer, 0.01)),
+        ("2-Schicht 0.01/0.1 ab 20 m", two_layer),
+        (f"Floez z_top={cfg['test_floez_z_top']} m", floez),
+    ]
+    out = []
+    for mi, (name, true_model) in enumerate(test_models):
+        field_data = m.run_1d_tdem_forward(
+            thicknesses, true_model, times, src_location, rx_location,
+            radius=radius_test, current=current_test)
+        data = field_data
+        if cfg.get("benchmark_noise", True):
+            data = m.add_receiver_noise(field_data.copy(), times,
+                                        n_stacks=n_stacks, seed=cfg["seed"] + mi)
+        # 1) one-pass NN
+        t0 = time.time()
+        nn_model = m.invert_direct(
+            inv_model, inv_norm, data, times, radius=radius_test,
+            current=current_test, device=device, dead_time=te,
+            sigma_bounds=tuple(cfg["sigma_range"]), n_stacks=n_stacks,
+            noise_floor_k=nfk)
+        t_nn = time.time() - t0
+        # 2) FFNN kalt + 3) FFNN warm
+        r_cold = invert_ffnn(C, data, times, radius_test, current_test,
+                              device, dead_time=te, n_stacks=n_stacks,
+                              noise_floor_k=nfk,
+                              sigma_bounds=tuple(cfg["sigma_range"]),
+                              n_starts=cfg["n_starts"], n_iter=cfg["n_iter"],
+                              lr=cfg["inv_lr"], reg_alpha_x=cfg["reg_alpha_x"],
+                              reg_alpha_s=cfg["reg_alpha_s"],
+                              w_clip=cfg["w_clip"], m0_warm=None,
+                              seed=cfg["seed"] + mi)
+        r_warm = invert_ffnn(C, data, times, radius_test, current_test,
+                             device, dead_time=te, n_stacks=n_stacks,
+                             noise_floor_k=nfk,
+                             sigma_bounds=tuple(cfg["sigma_range"]),
+                             n_starts=cfg["n_starts"], n_iter=cfg["n_iter"],
+                             lr=cfg["inv_lr"], reg_alpha_x=cfg["reg_alpha_x"],
+                             reg_alpha_s=cfg["reg_alpha_s"],
+                             w_clip=cfg["w_clip"], m0_warm=nn_model,
+                             seed=cfg["seed"] + mi)
+        # 4) SimPEG-Referenz (gecached)
+        sp_model = None
+        t_sp = None
+        if cfg.get("klassische_inversion", True):
+            skey = (f"ffnn:{name}:r{radius_test:.3f}:i{current_test:.3f}"
+                    f":mi{cfg['max_iter_simpeg']}:st{n_stacks}"
+                    f":te{te:.3e}:nk{nfk:.1f}")
+            t0 = time.time()
+            sp_model, _ = m.simpeg_inv_cached(
+                thicknesses, times, data, radius_test, current_test, skey,
+                noise_dt=nd, noise=True, max_iter=cfg["max_iter_simpeg"],
+                dead_time=te, noise_floor_k=nfk)
+            t_sp = time.time() - t0
+        entry = {
+            "name": name, "true_model": true_model.tolist(),
+            "data": data.tolist(), "field_data": field_data.tolist(),
+            "t_excl_s": te, "n_usable_channels": r_warm["n_usable_channels"],
+            "nn_model": nn_model.tolist(), "nn_factor": _med_factor(nn_model, true_model),
+            "nn_time_s": t_nn,
+            "ffnn_cold_factor": _med_factor(r_cold["sigma_best"], true_model),
+            "ffnn_warm_model": r_warm["sigma_best"].tolist(),
+            "ffnn_warm_p16": r_warm["p16"].tolist(),
+            "ffnn_warm_p84": r_warm["p84"].tolist(),
+            "ffnn_warm_factor": _med_factor(r_warm["sigma_best"], true_model),
+            "ffnn_cold_time_s": r_cold["runtime_s"],
+            "ffnn_warm_time_s": r_warm["runtime_s"],
+            "ffnn_hist": r_warm["hist"],
+        }
+        if sp_model is not None:
+            entry["simpeg_model"] = sp_model.tolist()
+            entry["simpeg_factor"] = _med_factor(sp_model, true_model)
+            entry["simpeg_time_s"] = t_sp
+        out.append(entry)
+        print(f"  [{name}] NN one-pass: Faktor {entry['nn_factor']:.2f} "
+              f"({t_nn*1e3:.1f} ms) | FFNN kalt: {entry['ffnn_cold_factor']:.2f} "
+              f"({r_cold['runtime_s']*1e3:.0f} ms) | FFNN warm: "
+              f"{entry['ffnn_warm_factor']:.2f} ({r_warm['runtime_s']*1e3:.0f} ms)"
+              + (f" | SimPEG: {entry['simpeg_factor']:.2f} "
+                 f"({t_sp:.1f} s)" if sp_model is not None else ""))
+    return out
+
+
+def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
+                   device, out_prefix, n_stacks=1024):
+    import matplotlib.pyplot as plt
+    n = len(benchmark)
+    fig, axes = plt.subplots(1, n, figsize=(5.2 * n, 6), sharey=True)
+    axes = np.atleast_1d(axes)
+    for ax, e in zip(axes, benchmark):
+        z, s = m._model_to_depth_profile(np.array(e["true_model"]), thicknesses)
+        ax.plot(s, z, "k-", lw=2.5, label="wahr")
+        z, s = m._model_to_depth_profile(np.array(e["nn_model"]), thicknesses)
+        ax.plot(s, z, "g--", lw=1.5, label="NN one-pass")
+        z, s = m._model_to_depth_profile(np.array(e["ffnn_warm_model"]), thicknesses)
+        ax.plot(s, z, "r--", lw=1.5, label="FFNN warm")
+        z, slo = m._model_to_depth_profile(np.array(e["ffnn_warm_p16"]), thicknesses)
+        z, shi = m._model_to_depth_profile(np.array(e["ffnn_warm_p84"]), thicknesses)
+        ax.fill_betweenx(z, slo, shi, color="r", alpha=0.2, label="FFNN p16-p84")
+        if "simpeg_model" in e:
+            z, s = m._model_to_depth_profile(np.array(e["simpeg_model"]),
+                                             thicknesses)
+            ax.plot(s, z, "b:", lw=1.5, label="SimPEG")
+        ax.set_xscale("log")
+        ax.invert_yaxis()
+        ax.set_title(e["name"], fontsize=9)
+        ax.set_xlabel("sigma (S/m)")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=7)
+    axes[0].set_ylabel("Tiefe (m)")
+    fig.suptitle(f"FFNN-Benchmark (R={radius_test} m, I={current_test} A, "
+                 f"{e['n_usable_channels']}/{len(times)} Kanaele nutzbar)")
+    fig.tight_layout()
+    fig.savefig(out_prefix + "_models.png", dpi=150)
+    fig.savefig(out_prefix + "_models.pdf")
+
+    # Daten-Fit + FFNN-Losskurve
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+    ax = axes[0]
+    for e in benchmark:
+        t = np.asarray(times)
+        ax.plot(t, np.abs(e["data"]), ".", ms=3, label=f"beobachtet ({e['name'][:12]})")
+        m_ln = torch.log(torch.as_tensor(
+            np.array(e["ffnn_warm_model"]), dtype=torch.float64,
+            device=device)).unsqueeze(0)
+        with torch.no_grad():
+            dp = ff_forward_torch(m_ln, C).cpu().numpy()[0]
+        ax.plot(t, np.abs(dp), "-", lw=1, label=f"FF(dpred FFNN) ({e['name'][:12]})")
+        nd = m.compute_noise_dt(t, n_stacks=n_stacks)
+        ax.plot(t, 3 * nd, "k--", lw=0.8, label="3*noise_dt (Floor)")
+    ax.set_xscale("log"); ax.set_yscale("log")
+    ax.set_xlabel("t (s)"); ax.set_ylabel("|dB/dt| (T/s)")
+    ax.grid(True, alpha=0.3); ax.legend(fontsize=6)
+    ax.set_title("Daten-Fit FFNN (verrauscht, Floor-Cut aktiv)")
+    ax = axes[1]
+    for e in benchmark:
+        ax.plot(e["ffnn_hist"], label=e["name"][:14])
+    ax.set_xlabel("Adam-Iteration"); ax.set_ylabel("Datenmisfit (log10, gewichtet)")
+    ax.set_yscale("log"); ax.grid(True, alpha=0.3); ax.legend(fontsize=7)
+    ax.set_title("FFNN-Schleife: Misfit-Verlauf (Multi-Start-Batch)")
+    fig.tight_layout()
+    fig.savefig(out_prefix + "_fit.png", dpi=150)
+    fig.savefig(out_prefix + "_fit.pdf")
+    print(f"Plots gespeichert: {out_prefix}_models.* / _fit.*")
+
+
+def main():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Geraet: {device}")
+    if device == "cuda":
+        print(f"GPU: {torch.cuda.get_device_name(0)}, "
+              f"VRAM: {torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB")
+    cfg = dict(CONFIG)
+    mode = "DEV" if DEV_MODE else "FULL"
+    if isinstance(cfg.get("radius"), (tuple, list)):
+        cfg["radius_test"] = min(cfg["radius_test"], 0.8 * cfg["radius"][1])
+        print(f"radius_test auf {cfg['radius_test']:.1f} m geklemmt (80 %)")
+    run_dir = m.make_run_dir()
+    t0 = time.time()
+    print("=" * 60)
+    print(f"FFNN-Lauf ({mode}) - exakter torch-Forward + Adam-Schleife")
+    print("=" * 60)
+
+    n_layer = cfg["n_layer"]
+    times = np.logspace(-5, np.log10(0.02), cfg["n_times"])
+    src_location = np.array([0.0, 0.0, 0.5])
+    rx_location = np.array([0.0, 0.0, 0.5])
+    thicknesses = m.make_fixed_layer_mesh(
+        z_multiplier=cfg["z_multiplier"], first_layer=cfg["first_layer"],
+        z_max=cfg["z_max"])
+    radius_test, current_test = cfg["radius_test"], cfg["current_test"]
+
+    # --- Phase 1: Trainingsdaten (Cache -> kein SimPEG-Neulauf, wenn vorhanden)
+    print(f"\n--- Phase 1: Datensatz ({cfg['n_samples']} Proben, Cache) ---")
+    models, responses, radii, currents = m.generate_training_data_1d(
+        n_samples=cfg["n_samples"], times=times,
+        src_location=src_location, rx_location=rx_location,
+        thicknesses=thicknesses, sigma_range=cfg["sigma_range"],
+        radius=cfg["radius"], current=cfg["current"],
+        n_workers=cfg["n_workers"], seed=cfg["seed"],
+        output_file=os.path.join(run_dir, "tdem_ffnn_data.npz"),
+        cache_json=m.training_cache_name(cfg["n_samples"], cfg["seed"],
+                                        cfg["sigma_range"]))
+
+    # --- Phase 2: one-pass Inversions-NN (Warm-Start), 1 Mitglied
+    print(f"\n--- Phase 2: one-pass NN (Warm-Start), {cfg['epochs']} Epochen ---")
+    inv_model, losses, inv_norm, metrics = m.train_inversion_mlp(
+        responses=responses, models=models, times=times,
+        n_model_params=n_layer, n_time_channels=len(times),
+        epochs=cfg["epochs"], batch_size=cfg["batch_size"], lr=cfg["lr"],
+        device=device, hidden_dims=cfg["inv_hidden_dims"],
+        radii=radii, currents=currents, seed=cfg["seed"],
+        split=tuple(cfg["split"]),
+        train_noise=cfg["train_noise"], n_stacks_train=cfg["n_stacks_train"],
+        noise_floor_k=cfg["noise_floor_k"],
+        checkpoint_file=os.path.join(run_dir, "tdem_inversion_checkpoint.pth"))
+    torch.save(inv_model.state_dict(),
+               os.path.join(run_dir, "inversion_mlp_final.pth"))
+    print(f"  test-RMSE log10(sigma) = {metrics['test_rmse_log10_sigma']:.4f}")
+
+    # --- Phase 3: torch-Forward-Kontstanten + Validierung gegen SimPEG
+    print("\n--- Phase 3: exakter torch-FF (GPU) bauen + validieren ---")
+    sim = build_simpeg_sim(thicknesses, times, src_location, rx_location,
+                          radius_test, current_test)
+    C = extract_forward_constants(sim, device)
+    print(f"  Konstanten: n_freq={C['freqs'].shape[0]}, "
+          f"n_lambdas={C['lambs'].shape[0]}, n_times={C['As'].shape[0]}, "
+          f"n_layer={C['thicknesses'].shape[0] + 1}")
+    fwd_err = validate_forward(C, thicknesses, times, src_location,
+                                rx_location, radius_test, current_test,
+                                n_check=cfg["n_check_forward"], device=device)
+
+    # --- Phase 4: Benchmark
+    print("\n--- Phase 4: Benchmark (NN one-pass vs FFNN kalt/warm vs SimPEG) ---")
+    benchmark = run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
+                              src_location, rx_location, radius_test,
+                              current_test, device, run_dir)
+
+    summary = {
+        "mode": mode, "config": {k: (list(v) if isinstance(v, tuple) else v)
+                                for k, v in cfg.items()},
+        "forward_validation_max_rel_err": fwd_err,
+        "inv_test_rmse_log10_sigma": metrics["test_rmse_log10_sigma"],
+        "benchmark": benchmark,
+        "total_runtime_s": round(time.time() - t0, 1),
+    }
+    with open(os.path.join(run_dir, "ffnn_results.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
+    print(f"Ergebnisse: {os.path.join(run_dir, 'ffnn_results.json')}")
+    plot_benchmark(benchmark, thicknesses, C, times, radius_test,
+                   current_test, device, os.path.join(run_dir, "ffnn"),
+                   n_stacks=cfg["n_stacks"])
+    print(f"\nGesamtlaufzeit: {time.time() - t0:.1f} s")
+
+
+if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
+    main()
