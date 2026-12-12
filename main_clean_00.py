@@ -153,7 +153,8 @@ DEV_CONFIG = {
     "test_floez_sigma_bg": 0.01,             # Nebengestein (S/m)
 
     # Benchmark-Extras (schnell, schaltbar)
-    "benchmark_noise": True,                 # Benchmark-Kurven mit FGM3D-Rauschen
+    "benchmark_noise": True,                 # zusaetzlich verrauschte Benchmark-Variante
+                                             # (FGM3D-Rauschen); clean wird immer gerechnet
     "speed_benchmark": True,                 # SimPEG-vs-NN Speed-Vergleich
     "n_benchmark_models": 1,                 # Modelle im Speed-Benchmark
 
@@ -1444,7 +1445,11 @@ def plot_comparisons(benchmark, thicknesses, output_prefix="tdem"):
         z, s = _model_to_depth_profile(np.array(e["true_model"]), thicknesses)
         ax.plot(s, z, "k-", lw=2, label="wahr")
         z, s = _model_to_depth_profile(np.array(e["nn_model"]), thicknesses)
-        ax.plot(s, z, "r--", label="NN-Inv")
+        ax.plot(s, z, "r--", label="NN-Inv (clean)")
+        if e.get("nn_model_noisy") is not None:
+            z, s = _model_to_depth_profile(np.array(e["nn_model_noisy"]),
+                                           thicknesses)
+            ax.plot(s, z, ":", color="tab:orange", label="NN-Inv (verrauscht)")
         if e.get("simpeg_model") is not None:
             z, s = _model_to_depth_profile(np.array(e["simpeg_model"]),
                                            thicknesses)
@@ -1691,21 +1696,31 @@ def run_pipeline(device="cuda"):
             radius=radius_test, current=current_test,
         )
         simpeg_data = field_data.copy()  # unverrauscht fuer Plots
-        # leichtes Rausch-Robustness (geseeded, ohne zusaetzlichen SimPEG-Lauf)
-        if cfg.get("benchmark_noise", False):
-            field_data = add_receiver_noise(
-                field_data, times, n_stacks=n_stacks_b,
-                seed=cfg.get("seed", 42))
-        # NN-Inversion: ein Durchlauf, Totzeit-Kanaele maskiert
+        # NN-Inversion auf dem sauberen SimPEG-Forward (reiner Modellfehler)
         nn_model = invert_direct(
             inv_model, inv_norm_stats, field_data, times,
             radius=radius_test, current=current_test,
             device=device, dead_time=t_off["t_excl"],
         )
+        # zusaetzlich verrauschte Variante (Feldrealitaet, geseeded)
+        nn_model_noisy = None
+        field_data_noisy = None
+        if cfg.get("benchmark_noise", False):
+            field_data_noisy = add_receiver_noise(
+                field_data.copy(), times, n_stacks=n_stacks_b,
+                seed=cfg.get("seed", 42))
+            nn_model_noisy = invert_direct(
+                inv_model, inv_norm_stats, field_data_noisy, times,
+                radius=radius_test, current=current_test,
+                device=device, dead_time=t_off["t_excl"],
+            )
+        # SimPEG-Referenz auf der Feld-Kurve (ggf. verrauscht)
         simpeg_model = None
         if klassisch:  # teure SimPEG-Inversion nur wenn eingeschaltet
             simpeg_model, _ = invert_simpeg_1d(
-                thicknesses, times, field_data,
+                thicknesses, times,
+                field_data_noisy if field_data_noisy is not None
+                else field_data,
                 radius=radius_test, current=current_test,
                 noise=False, max_iter=cfg.get("max_iter_simpeg", 150),
             )
@@ -1717,15 +1732,23 @@ def run_pipeline(device="cuda"):
             "nn_median_factor": _med_factor(nn_model, true_model),
             "nn_peak_layer": int(np.argmax(nn_model)),
             "true_peak_layer": int(np.argmax(true_model)),
+            "nn_model_noisy": (nn_model_noisy.tolist()
+                               if nn_model_noisy is not None else None),
+            "nn_median_factor_noisy": (
+                _med_factor(nn_model_noisy, true_model)
+                if nn_model_noisy is not None else None),
             "simpeg_model": (simpeg_model.tolist()
                              if simpeg_model is not None else None),
             "simpeg_median_factor": (_med_factor(simpeg_model, true_model)
                                      if simpeg_model is not None else None),
         }
         benchmark.append(entry)
-        line = (f"  [{name}] NN: Faktor {entry['nn_median_factor']:.2f}, "
+        line = (f"  [{name}] NN: Faktor {entry['nn_median_factor']:.2f} (clean), "
                 f"Peak Schicht {entry['nn_peak_layer']} "
                 f"(wahr {entry['true_peak_layer']})")
+        if entry["nn_median_factor_noisy"] is not None:
+            line += (f" | verrauscht: Faktor "
+                     f"{entry['nn_median_factor_noisy']:.2f}")
         if entry["simpeg_median_factor"] is not None:
             line += f" | SimPEG: Faktor {entry['simpeg_median_factor']:.2f}"
         print(line)
@@ -1780,7 +1803,8 @@ def run_pipeline(device="cuda"):
         true_thicknesses=thicknesses,
         inverted_model=result,
         inverted_thicknesses=thicknesses,
-        observed_data=field_data,
+        observed_data=(field_data_noisy if field_data_noisy is not None
+                         else field_data),
         predicted_data=predicted_data,
         times=times,
         train_losses=losses,
