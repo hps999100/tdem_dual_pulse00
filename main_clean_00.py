@@ -192,7 +192,7 @@ FULL_CONFIG = {
     "current_test": 5.0,                     # Tests (Skalar, im Bereich)
 
     # Phase 2: Inversions-NN trainieren
-    "inv_hidden_dims": [512, 512, 512],      # FULL: 100k-Sweep -> 1024^3 bester Test-RMSE, 512^3 guter Kompromiss
+    "inv_hidden_dims": [128, 128, 128, 128, 128, 128, 128, 128],      # FULL: 100k-Sweep -> tief-schmal (128x8) bester Eval-Score 2.90; reines Test-RMSE gewinnt 512x4 (0.735), angewendete Inversion aber 128x8
     "epochs": 300,
     "batch_size": 2048,                       # grosszuegig auf der 4070 moeglich
     "lr": 2e-3,                             # Lernrate (linear mit Batch skaliert)
