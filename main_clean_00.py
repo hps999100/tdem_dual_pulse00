@@ -1516,6 +1516,44 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
         with open(output_file, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
         print(f"Referenz-Inversion gespeichert: {output_file}")
+        # kompakte Review-Dateien (flach, ohne Arrays) zum Durchgeben/Weiterverarbeiten
+        base = output_file[:-5] if output_file.endswith(".json") else output_file
+        review = {
+            "meta": {"created": datetime.now().isoformat(),
+                     "n_reference_models": n_reference_models,
+                     "seed_start": seed_start, "radius_m": radius,
+                     "current_A": current, "n_stacks": n_stacks,
+                     "noise": noise, "dead_time_s": dead_time,
+                     "max_iter_simpeg": max_iter_simpeg,
+                     "median_nn_factor": summary.get("median_nn_factor"),
+                     "median_simpeg_factor": summary.get("median_simpeg_factor")},
+            "models": [{
+                "seed": mm["seed"], "model_class": mm["model_class"],
+                "runtime_s": mm["runtime_s"],
+                "true_peak_layer": mm["true_peak_layer"],
+                "nn_peak_layer": mm["nn_peak_layer"],
+                "nn_median_factor": mm["nn_median_factor"],
+                "simpeg_peak_layer": mm.get("simpeg_peak_layer"),
+                "simpeg_median_factor": mm.get("simpeg_median_factor"),
+            } for mm in summary["models"]],
+        }
+        with open(base + "_review.json", "w", encoding="utf-8") as f:
+            json.dump(review, f, indent=2, ensure_ascii=False)
+        import csv
+        with open(base + "_review.csv", "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["seed", "model_class", "runtime_s", "true_peak_layer",
+                        "nn_peak_layer", "nn_median_factor",
+                        "simpeg_peak_layer", "simpeg_median_factor"])
+            for r in review["models"]:
+                w.writerow([r["seed"], r["model_class"], r["runtime_s"],
+                            r["true_peak_layer"], r["nn_peak_layer"],
+                            f"{r['nn_median_factor']:.3f}",
+                            r["simpeg_peak_layer"],
+                            None if r["simpeg_median_factor"] is None
+                            else f"{r['simpeg_median_factor']:.3f}"])
+        print(f"Review-Export (flach, zum Durchgeben): {base}_review.json / "
+              f"{base}_review.csv")
 
     if plot:
         import matplotlib.pyplot as plt
