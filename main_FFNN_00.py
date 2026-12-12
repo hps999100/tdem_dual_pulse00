@@ -19,6 +19,12 @@ Idee (best of both worlds):
     dann Benchmark: direktes NN vs FFNN(kalt) vs FFNN(warm) vs SimPEG-Ref.
 
 Aufruf:  python main_FFNN_00.py   (aus dem Repo-Ordner; Caches sind CWD-relativ)
+         python main_FFNN_00.py --forward-only   (nur torch-FF + Validierung + Speed)
+
+# TODO (offen):
+# - complex64 statt complex128 im torch-FF testen (~2x Speed; Genauigkeit dann
+#   ~1e-4 rel - validate_forward zeigt es an) -> FFNN-Schleife schneller
+# - FFNN-Ergebnisse cachen (wie simpeg_inv_cache), damit 2. Lauf ohne Rechenzeit
 """
 import json
 import os
@@ -55,6 +61,7 @@ _NEED = {
     "simpeg_inv_cached": ("noise_floor_k",),
     "add_receiver_noise": (),
     "make_deep_floez_model": (),
+    "make_background_model": (),
     "_model_to_depth_profile": (),
     "make_run_dir": (),
     "generate_random_1d_model": (),
@@ -100,6 +107,11 @@ DEV_CONFIG = {
     "reg_alpha_x": 0.5,       # Glaettung (log10-sigma-Differenzen)
     "reg_alpha_s": 0.01,     # Referenzmodell (log10 1e-2 = -2)
     "w_clip": 1e4,           # SNR^2-Gewichtung gedeckelt
+    "n_benchmark_random": 7,     # zusaetzliche Zufalls-Untergruende im Benchmark
+                                 # (3 kanonisch + 7 zufaellig = 10 Diagramme)
+    "early_stop_patience": 40,   # FFNN: Abbruch, wenn Misfit diese Iterationen
+                                 # lang nicht um early_stop_tol sinkt
+    "early_stop_tol": 1e-4,      # rel. Verbesserungsschwelle fuer Early Stop
     "n_check_forward": 5,     # Validierung torch-FF vs SimPEG
     # Benchmark
     "benchmark_noise": True,
@@ -121,6 +133,7 @@ FULL_CONFIG = {
     "noise_floor_k": 3.0, "n_stacks": 1024,
     "n_starts": 16, "n_iter": 300, "inv_lr": 0.05,
     "reg_alpha_x": 0.5, "reg_alpha_s": 0.01, "w_clip": 1e4,
+    "n_benchmark_random": 7, "early_stop_patience": 40, "early_stop_tol": 1e-4,
     "n_check_forward": 5,
     "benchmark_noise": True,
     "klassische_inversion": True, "max_iter_simpeg": 150,
@@ -325,7 +338,8 @@ def invert_ffnn(C, data, times, radius, current, device,
                 dead_time=0.0, n_stacks=1024, noise_floor_k=3.0,
                 sigma_bounds=(1e-4, 10.0), n_starts=8, n_iter=300, lr=0.05,
                 reg_alpha_x=0.5, reg_alpha_s=0.01, w_clip=1e4,
-                m0_warm=None, seed=42, m_ref_log10=-2.0):
+                m0_warm=None, seed=42, m_ref_log10=-2.0,
+                early_stop_patience=40, early_stop_tol=1e-4):
     """ Iterative Inversion durch das exakte torch-FF (GPU, autograd).
 
     Parameter mv = log10(sigma) je Schicht, (n_starts, n_layer), alle Starts
@@ -371,6 +385,7 @@ def invert_ffnn(C, data, times, radius, current, device,
 
     opt = torch.optim.Adam([mv], lr=lr)
     hist, loss_starts = [], None
+    best_loss, no_improve = float("inf"), 0
     t0 = time.time()
     for it in range(n_iter):
         opt.zero_grad()
@@ -385,6 +400,15 @@ def invert_ffnn(C, data, times, radius, current, device,
         with torch.no_grad():
             mv.clamp_(lo, hi)
         hist.append(float(loss_d.detach().cpu()))
+        # Early Stopping: abbrechen, wenn der Datenmisfit nicht mehr sinkt
+        if hist[-1] < best_loss * (1.0 - early_stop_tol):
+            best_loss, no_improve = hist[-1], 0
+        else:
+            no_improve += 1
+        if no_improve >= early_stop_patience:
+            print(f"    FFNN early stop nach iter {it+1}/{n_iter} "
+                  f"(Misfit {best_loss:.4f})")
+            break
         if (it + 1) % 50 == 0 or it == 0:
             print(f"    FFNN iter {it+1}/{n_iter}: Datenmisfit(log)={hist[-1]:.4f}")
     runtime = time.time() - t0
@@ -441,6 +465,11 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
         ("2-Schicht 0.01/0.1 ab 20 m", two_layer),
         (f"Floez z_top={cfg['test_floez_z_top']} m", floez),
     ]
+    # zusaetzlich n_benchmark_random Zufalls-Untergruende (geseeded -> stabil)
+    for i in range(int(cfg.get("n_benchmark_random", 7))):
+        seed_i = int(cfg["seed"]) + 100 + i
+        test_models.append((f"Zufall seed={seed_i}",
+                            m.make_background_model(thicknesses, seed=seed_i)))
     out = []
     for mi, (name, true_model) in enumerate(test_models):
         field_data = m.run_1d_tdem_forward(
@@ -467,7 +496,9 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                               lr=cfg["inv_lr"], reg_alpha_x=cfg["reg_alpha_x"],
                               reg_alpha_s=cfg["reg_alpha_s"],
                               w_clip=cfg["w_clip"], m0_warm=None,
-                              seed=cfg["seed"] + mi)
+                              seed=cfg["seed"] + mi,
+                              early_stop_patience=cfg.get("early_stop_patience", 40),
+                              early_stop_tol=cfg.get("early_stop_tol", 1e-4))
         r_warm = invert_ffnn(C, data, times, radius_test, current_test,
                              device, dead_time=te, n_stacks=n_stacks,
                              noise_floor_k=nfk,
@@ -476,7 +507,9 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                              lr=cfg["inv_lr"], reg_alpha_x=cfg["reg_alpha_x"],
                              reg_alpha_s=cfg["reg_alpha_s"],
                              w_clip=cfg["w_clip"], m0_warm=nn_model,
-                             seed=cfg["seed"] + mi)
+                             seed=cfg["seed"] + mi,
+                             early_stop_patience=cfg.get("early_stop_patience", 40),
+                             early_stop_tol=cfg.get("early_stop_tol", 1e-4))
         # 4) SimPEG-Referenz (gecached)
         sp_model = None
         t_sp = None
@@ -519,38 +552,66 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
     return out
 
 
+def _draw_model_panel(ax, e, thicknesses):
+    """ Ein Benchmark-Modell als Tiefenprofil-Panel: wahr / NN one-pass /
+    FFNN warm (+ p16/p84-Band aus den Multi-Starts) / SimPEG. """
+    z, s = m._model_to_depth_profile(np.array(e["true_model"]), thicknesses)
+    ax.plot(s, z, "k-", lw=2.5, label="wahr")
+    z, s = m._model_to_depth_profile(np.array(e["nn_model"]), thicknesses)
+    ax.plot(s, z, "g--", lw=1.5, label="NN one-pass")
+    z, s = m._model_to_depth_profile(np.array(e["ffnn_warm_model"]), thicknesses)
+    ax.plot(s, z, "r--", lw=1.5, label="FFNN warm")
+    z, slo = m._model_to_depth_profile(np.array(e["ffnn_warm_p16"]), thicknesses)
+    z, shi = m._model_to_depth_profile(np.array(e["ffnn_warm_p84"]), thicknesses)
+    ax.fill_betweenx(z, slo, shi, color="r", alpha=0.2, label="FFNN p16-p84")
+    if "simpeg_model" in e:
+        z, s = m._model_to_depth_profile(np.array(e["simpeg_model"]),
+                                         thicknesses)
+        ax.plot(s, z, "b:", lw=1.5, label="SimPEG")
+    ax.set_xscale("log")
+    ax.invert_yaxis()
+    ax.set_xlabel("sigma (S/m)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=7)
+
+
 def plot_benchmark(benchmark, thicknesses, C, times, radius_test, current_test,
                    device, out_prefix, n_stacks=1024):
     import matplotlib.pyplot as plt
     n = len(benchmark)
-    fig, axes = plt.subplots(1, n, figsize=(5.2 * n, 6), sharey=True)
-    axes = np.atleast_1d(axes)
-    for ax, e in zip(axes, benchmark):
-        z, s = m._model_to_depth_profile(np.array(e["true_model"]), thicknesses)
-        ax.plot(s, z, "k-", lw=2.5, label="wahr")
-        z, s = m._model_to_depth_profile(np.array(e["nn_model"]), thicknesses)
-        ax.plot(s, z, "g--", lw=1.5, label="NN one-pass")
-        z, s = m._model_to_depth_profile(np.array(e["ffnn_warm_model"]), thicknesses)
-        ax.plot(s, z, "r--", lw=1.5, label="FFNN warm")
-        z, slo = m._model_to_depth_profile(np.array(e["ffnn_warm_p16"]), thicknesses)
-        z, shi = m._model_to_depth_profile(np.array(e["ffnn_warm_p84"]), thicknesses)
-        ax.fill_betweenx(z, slo, shi, color="r", alpha=0.2, label="FFNN p16-p84")
-        if "simpeg_model" in e:
-            z, s = m._model_to_depth_profile(np.array(e["simpeg_model"]),
-                                             thicknesses)
-            ax.plot(s, z, "b:", lw=1.5, label="SimPEG")
-        ax.set_xscale("log")
-        ax.invert_yaxis()
-        ax.set_title(e["name"], fontsize=9)
-        ax.set_xlabel("sigma (S/m)")
-        ax.grid(True, alpha=0.3)
-        ax.legend(fontsize=7)
+    # Grid ueber alle Modelle (z. B. 10 = 2x5)
+    ncols = min(5, n)
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols,
+                             figsize=(4.4 * ncols, 5.2 * nrows), sharey=True)
+    axes = np.atleast_1d(axes).ravel()
+    for ax in axes[n:]:
+        ax.axis("off")
+    for i, (ax, e) in enumerate(zip(axes, benchmark)):
+        _draw_model_panel(ax, e, thicknesses)
+        ax.set_title(f"{i}: {e['name'][:26]}", fontsize=8)
     axes[0].set_ylabel("Tiefe (m)")
-    fig.suptitle(f"FFNN-Benchmark (R={radius_test} m, I={current_test} A, "
-                 f"{e['n_usable_channels']}/{len(times)} Kanaele nutzbar)")
+    fig.suptitle(f"FFNN-Benchmark ({n} Modelle, R={radius_test} m, "
+                 f"I={current_test} A, "
+                 f"{benchmark[0]['n_usable_channels']}/{len(times)} Kanaele nutzbar)")
     fig.tight_layout()
     fig.savefig(out_prefix + "_models.png", dpi=150)
     fig.savefig(out_prefix + "_models.pdf")
+    plt.close(fig)
+    # zusaetzlich EIN Diagramm pro Modell
+    for i, e in enumerate(benchmark):
+        fig1, ax1 = plt.subplots(figsize=(5, 6))
+        _draw_model_panel(ax1, e, thicknesses)
+        ax1.set_title(f"{i}: {e['name']}  (FFNN warm Faktor "
+                      f"{e['ffnn_warm_factor']:.2f}, NN {e['nn_factor']:.2f}"
+                      + (f", SimPEG {e['simpeg_factor']:.2f}"
+                         if "simpeg_factor" in e else "") + ")", fontsize=8)
+        ax1.set_ylabel("Tiefe (m)")
+        fig1.tight_layout()
+        fig1.savefig(f"{out_prefix}_model{i:02d}.png", dpi=150)
+        plt.close(fig1)
+    print(f"Modell-Diagramme: {out_prefix}_models.png + "
+          f"{out_prefix}_model00..{n-1:02d}.png ({n} Stueck)")
 
     # Daten-Fit + FFNN-Losskurve
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
