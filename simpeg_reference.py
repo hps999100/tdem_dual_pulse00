@@ -32,11 +32,13 @@ if REPO_DIR:
 else:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# --- Stale-Guard: Skript MUSS aus dem Repo-Ordner gestartet werden ---
-# Repo holen: einmalig 'git clone https://github.com/hps999100/tdem_dual_pulse00.git'
-# (dann .git vorhanden, updates via 'git pull') ODER GitHub-ZIP downloaden und
-# entpacken + leere Datei TDEM_REPO_OK im Ordner anlegen. Sonst laufen alte
-# Kopien aus Downloads/Caches unbemerkt; Caches sind CWD-relativ.
+# --- Stale-Guard (NUR Warnung, kein Abbruch) ---
+# Beim Start werden Skript-Pfad, SHA1 und git HEAD (falls verfuegbar) gedruckt,
+# damit alte Kopien (z. B. aus ~/Downloads) anhand der SHA1 erkannt werden.
+# Das Skript darf von UEBERALL gestartet werden - auch auf Feld-Laptops ohne
+# git/GitHub (einfach die .py-Dateien in einen Ordner kopieren). Caches liegen
+# CWD-relativ in ./tdem_results/. Updates: auf dem Entwicklungs-PC 'git pull'
+# im Repo-Ordner, dann die .py-Dateien auf den Laptop kopieren.
 import hashlib as _hl
 _SCRIPT = os.path.abspath(__file__)
 _SDIR = os.path.dirname(_SCRIPT)
@@ -53,14 +55,11 @@ except Exception:
 if not (os.path.isdir(os.path.join(_SDIR, ".git"))
         or os.path.isfile(os.path.join(_SDIR, "TDEM_REPO_OK"))) \
         and os.environ.get("TDEM_ALLOW_NONREPO") != "1":
-    raise SystemExit(
-        "STALE-GUARD: Skript liegt NICHT im Repo-Ordner (kein .git, kein "
-        "TDEM_REPO_OK):\n"
-        f"  {_SCRIPT}\n"
-        "Repo einmalig holen: 'git clone https://github.com/hps999100/"
-        "tdem_dual_pulse00.git' (Updates: 'git pull') oder GitHub-ZIP "
-        "entpacken + leere Datei TDEM_REPO_OK anlegen. Dann AUS DIESEM ORDNER "
-        "starten (Caches sind CWD-relativ!). Ausnahme: TDEM_ALLOW_NONREPO=1.")
+    print("WARNUNG (Stale-Guard): kein .git/TDEM_REPO_OK im Skript-Ordner -\n"
+          f"  {_SCRIPT}\n"
+          "  Version anhand der SHA1 oben pruefen (Entwicklungs-PC: git pull "
+          "im Repo-Ordner). Caches liegen CWD-relativ in ./tdem_results/.\n"
+          "  Feld-Laptop ohne git/GitHub darf hier normal weiterlaufen.")
 # --- Ende Stale-Guard ---
 import main_clean_00 as m
 
