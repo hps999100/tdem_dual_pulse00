@@ -111,7 +111,7 @@ DEV_CONFIG = {
     "inv_lr": 0.05,          # Lernrate im log10-sigma-Raum
     "reg_alpha_x": 0.02,      # Glaettung (log10-sigma-Differenzen) - sehr klein: fast reiner
                                # Misfit, sonst plattiert das Modell (wenig Sensitivitaet in der Tiefe)
-    "reg_alpha_s": 0.001,    # Referenzmodell-Pull (log10 1e-2 = -2) - klein, sonst Bias
+    "reg_alpha_s": 0.0,       # Referenzmodell-Pull AUS (0 = kein Bias auf Hintergrund; Anomalien/Spruenge bleiben erhalten)
     "w_clip": 1e4,           # SNR^2-Gewichtung gedeckelt (nur bei ffnn_chan_weight="snr2")
     "ffnn_chan_weight": "equal",  # "equal" = alle nutzbaren Kanaele Gewicht 1 (spaete/deep-Kanaele
                                   # staerker, gut fuer Flöz in der Tiefe); "snr2" = (|d|/noise)^2
@@ -155,7 +155,7 @@ FULL_CONFIG = {
     "train_noise": True, "n_stacks_train": (256.0, 4096.0),
     "noise_floor_k": 3.0, "n_stacks": 1024,
     "n_starts": 16, "n_iter": 300, "inv_lr": 0.05,
-    "reg_alpha_x": 0.02, "reg_alpha_s": 0.001, "w_clip": 1e4,
+    "reg_alpha_x": 0.02, "reg_alpha_s": 0.0, "w_clip": 1e4,
     "ffnn_chan_weight": "equal",  # Kanalgewichtung im FFNN-Misfit: "equal" oder "snr2"
     "n_benchmark_random": 7, "early_stop_patience": 40, "early_stop_tol": 1e-4,
     "ffnn_optimizer": "nadam",
@@ -473,7 +473,7 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
             smooth = torch.sqrt(dmv ** 2 + 1e-6)
         else:
             smooth = dmv ** 2
-        loss_r = beta_t * ((w_layer_t * (mv - m_ref) ** 2).mean()
+        loss_r = beta_t * (reg_alpha_s * (w_layer_t * (mv - m_ref) ** 2).mean()
                            + reg_alpha_x * (w_bnd_t * smooth).mean())
         loss = loss_d + loss_r
         loss.backward()
