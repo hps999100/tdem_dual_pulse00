@@ -1286,8 +1286,12 @@ def compute_noise_dt(times, n_stacks=32, noise_density_pt=20.0,
 
 def invert_simpeg_1d(thicknesses, times, observed_data,
                      radius=20.0, current=5.0, noise_dt=None,
-                     noise=True, max_iter=50):
+                     noise=True, max_iter=50, dead_time=0.0):
     """Klassische SimPEG-Inversion einer 1D-TDEM-Sondung.
+
+    dead_time: Kanaele mit t < dead_time bekommen Gewicht 0 im Misfit
+    (std -> 1e30), identisch zur Totzeit-Maske des Inversions-NN -
+    damit SimPEG und NN auf GENAU denselben Daten/Annahmen invertieren.
 
     Wird von der Referenz-Inversion UND dem Profil-Test verwendet
     (identische Einstellungen, damit beide vergleichbar bleiben).
@@ -1320,12 +1324,12 @@ def invert_simpeg_1d(thicknesses, times, observed_data,
         survey=survey, thicknesses=thicknesses,
         sigmaMap=sp_maps.ExpMap(nP=n_layer),
     )
-    data_obj = sp_data.Data(
-        survey, dobs=observed_data,
-        standard_deviation=np.maximum(
-            noise_dt, 1e-2 * np.abs(observed_data)
-        ) if noise else 1e-4 * np.abs(observed_data),
-    )
+    std = (np.maximum(noise_dt, 1e-2 * np.abs(observed_data))
+           if noise else 1e-4 * np.abs(observed_data))
+    if dead_time and dead_time > 0.0:
+        # Totzeit-Kanaele maskieren (Gewicht 0), wie beim Inversions-NN
+        std = np.where(np.asarray(times) >= dead_time, std, 1e30)
+    data_obj = sp_data.Data(survey, dobs=observed_data, standard_deviation=std)
     # Tikhonov/Smoothness auf log-Sigma; echtes 1D-TensorMesh aus den
     # Schichtdicken (+ zusaetzliche unterste Zelle fuer den Halbraum)
     h = list(np.diff(np.concatenate(([0.0],
@@ -1384,14 +1388,15 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
                        key,
                        cache_file=os.path.join("tdem_results",
                                                 "simpeg_inv_cache.json"),
-                       noise_dt=None, noise=True, max_iter=50):
+                       noise_dt=None, noise=True, max_iter=50, dead_time=0.0):
     """SimPEG-Inversion mit JSON-Cache. Vor dem Lauf wird geprueft, ob fuer
     `key` schon ein Ergebnis vorliegt (dann KEIN SimPEG-Lauf); sonst wird
     invertiert und das Ergebnis gespeichert."""
     cache = simpeg_inv_cache_load(cache_file)
     params = {"radius": float(radius), "current": float(current),
               "max_iter": int(max_iter), "noise": bool(noise),
-              "noise_dt_present": noise_dt is not None}
+              "noise_dt_present": noise_dt is not None,
+              "dead_time": float(dead_time)}
     hit = cache.get(key)
     if (hit is not None and hit.get("simpeg_model") is not None
             and hit.get("params") == params):
@@ -1402,7 +1407,7 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
               f"-> wird neu gerechnet")
     model, dpred = invert_simpeg_1d(
         thicknesses, times, observed_data, radius=radius, current=current,
-        noise_dt=noise_dt, noise=noise, max_iter=max_iter)
+        noise_dt=noise_dt, noise=noise, max_iter=max_iter, dead_time=dead_time)
     cache[key] = {
         "params": params,
         "simpeg_model": None if model is None else model.tolist(),
@@ -1463,10 +1468,12 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
         # 1) klassische SimPEG-Inversion (Referenz, minuten-schnell);
         #    Ergebnis-Cache: vor dem Lauf pruefen, ob schon gerechnet
         skey = (f"ref:seed{seed}:r{radius:.3f}:i{current:.3f}"
-                f":mi{max_iter_simpeg}:n{int(noise)}:st{n_stacks}")
+                f":mi{max_iter_simpeg}:n{int(noise)}:st{n_stacks}"
+                f":te{dead_time:.3e}")
         simpeg_model, _ = simpeg_inv_cached(
             thicknesses, times, observed_data, radius, current, skey,
-            noise_dt=noise_dt, noise=noise, max_iter=max_iter_simpeg)
+            noise_dt=noise_dt, noise=noise, max_iter=max_iter_simpeg,
+            dead_time=dead_time)
         # 2) Inversions-NN (ein Durchlauf)
         nn_model = invert_direct(
             inv_model, inv_norm_stats, observed_data, times,
@@ -1878,13 +1885,15 @@ def run_pipeline(device="cuda"):
         if klassisch:  # teure SimPEG-Inversion nur wenn eingeschaltet (Cache!)
             skey = (f"bench:{name}:r{radius_test:.3f}:i{current_test:.3f}"
                     f":mi{cfg.get('max_iter_simpeg', 150)}"
-                    f":noise{int(field_data_noisy is not None)}")
+                    f":noise{int(field_data_noisy is not None)}"
+                    f":te{t_off['t_excl']:.3e}")
             simpeg_model, _ = simpeg_inv_cached(
                 thicknesses, times,
                 field_data_noisy if field_data_noisy is not None
                 else field_data,
                 radius_test, current_test, skey,
-                noise=False, max_iter=cfg.get("max_iter_simpeg", 150))
+                noise=False, max_iter=cfg.get("max_iter_simpeg", 150),
+                dead_time=t_off["t_excl"])
         entry = {
             "name": name,
             "true_model": true_model.tolist(),
