@@ -70,6 +70,12 @@ SWEEP = {
         [256, 256, 256],
         [128, 128, 128, 128],
         [128, 128, 128, 128, 128, 128],
+        # neu zum Ausloten: breiter (mehr Neuronen) und tiefer (mehr Schichten)
+        [1024, 1024],
+        [1024, 1024, 1024],
+        [512, 512, 512, 512],
+        [256, 256, 256, 256],
+        [128, 128, 128, 128, 128, 128, 128, 128],
     ],
     "out_dir": os.path.join("tdem_results", "sweep_hidden_dims"),
 }
