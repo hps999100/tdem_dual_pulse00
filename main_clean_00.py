@@ -40,6 +40,25 @@
 #    Kanaele t < turnoff_exclusion_time(R_i, I_i) in _build_inv_features
 #    ebenfalls nullen, damit Training und Inferenz dieselbe Maske sehen.
 # =============================================================================
+# =============================================================================
+# REFERENZEN (ML/NN-Inversion & Surrogate fuer TDEM/AEM):
+# - Wu et al. 2022: AEM-1D-Inversion per NN (Kurve + Hoehe -> 1D-Profil),
+#   ein Durchlauf (wie unser invert_direct)
+# - Wu, Huang, Zhao 2024, GJI 238(3):1774, doi:10.1093/gji/ggae244 (PGNN):
+#   Physik-Misfit in der Loss + vortrainierter Forward-Approximator;
+#   2.7e6 AEM-Sondierungen in Minuten auf normalem PC
+# - Yu, Zhang, Yu 2024, Appl. Sci. 14:8883, doi:10.3390/app14198883:
+#   CNN-1D-Inversion airborne TDEM, Training aus 2 Modellgeneratoren
+# - Deleersnyder, Dudal, Hermans 2024, Comput. Geosci. (arXiv:2311.13998):
+#   AI-Surrogate als 3D-Korrektur des 1D-AEM-Modells (nur ~5090 Proben)
+# - Bording et al. 2021: NN-Fast-Forward fuer bodengebundenes TDEM,
+#   Faktor ~13 schneller, 98 % innerhalb 3 % rel. Fehler
+# - GJI 247(1) ggag344, doi:10.1093/gji/ggag344: realistische Rausch-/
+#   Trainingsdaten (inkl. Rauschen/Luecken) wichtig fuer NN-AEM-Inversion;
+#   RMS-Loss besser als MSE (weniger Oberflaechen-Oszillationen) -> TODO 4/5
+# - arXiv:2503.01221: bootstrapped AEM-NN-Inversion mit Netz fuer variable
+#   Akquisitionsparameter (vgl. unsere log10(R)/log10(I)-Konditionierung)
+# =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
 
