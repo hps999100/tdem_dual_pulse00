@@ -1435,7 +1435,8 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
                             radius=20.0, current=5.0, device="cuda",
                             n_reference_models=3, seed_start=100,
                             n_stacks=1024, noise=True, dead_time=0.0,
-                            max_iter_simpeg=50, output_file=None, plot=True):
+                            max_iter_simpeg=50, output_file=None, plot=True,
+                            special_geoms=((80.0, 10.0), (10.0, 2.0))):
     """Referenz-Vergleich: klassische SimPEG-Inversion vs. Inversions-NN.
 
     Fuer n_reference_models Testmodelle (erste Haelfte Floez, zweite Haelfte
@@ -1444,6 +1445,11 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
     Daten: SimPEG (ProjectedGradient, max_iter_simpeg) und das Inversions-NN
     (invert_direct, ein Durchlauf, ms-schnell). Auswertung gegen das wahre
     Modell: Peak-Schicht, Median-Faktor (10^median|dlog10|).
+
+    Geometrie je Modell: Modell 0 mit (radius, current); Modelle 1 und 2
+    mit special_geoms[0] bzw. [1] (default: (80 m, 10 A) und (10 m, 2 A));
+    alle uebrigen wieder (radius, current). Totzeit t_excl wird pro Geometrie
+    neu gerechnet (ausser special_geoms leer -> dead_time-PARAM).
     """
     import time
     src_location = np.array([0.0, 0.0, 0.5])
@@ -1451,8 +1457,13 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
     n_layer = len(thicknesses) + 1
     noise_dt = compute_noise_dt(times, n_stacks=n_stacks) if noise else None
 
+    geoms = [(float(radius), float(current))] * n_reference_models
+    for j, g in enumerate(special_geoms or []):
+        if j + 1 < n_reference_models:
+            geoms[j + 1] = (float(g[0]), float(g[1]))
     summary = {"n_reference_models": n_reference_models,
                "radius_m": radius, "current_A": current,
+               "geometries": geoms,
                "n_stacks": n_stacks, "noise": noise, "dead_time_s": dead_time,
                "models": []}
     for k in range(n_reference_models):
@@ -1464,10 +1475,13 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
         else:
             true_model = make_background_model(thicknesses, seed=seed)
             model_class = "background"
+        r_k, c_k = geoms[k]
+        te_k = (turnoff_exclusion_time(r_k, c_k)["t_excl"]
+                if special_geoms else dead_time)
         t0 = time.time()
         field_data = run_1d_tdem_forward(
             thicknesses, true_model, times,
-            src_location, rx_location, radius=radius, current=current)
+            src_location, rx_location, radius=r_k, current=c_k)
         observed_data = field_data.copy()
         if noise:
             observed_data = add_receiver_noise(
@@ -1475,18 +1489,18 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
 
         # 1) klassische SimPEG-Inversion (Referenz, minuten-schnell);
         #    Ergebnis-Cache: vor dem Lauf pruefen, ob schon gerechnet
-        skey = (f"ref:seed{seed}:r{radius:.3f}:i{current:.3f}"
+        skey = (f"ref:seed{seed}:r{r_k:.3f}:i{c_k:.3f}"
                 f":mi{max_iter_simpeg}:n{int(noise)}:st{n_stacks}"
-                f":te{dead_time:.3e}")
+                f":te{te_k:.3e}")
         simpeg_model, _ = simpeg_inv_cached(
-            thicknesses, times, observed_data, radius, current, skey,
+            thicknesses, times, observed_data, r_k, c_k, skey,
             noise_dt=noise_dt, noise=noise, max_iter=max_iter_simpeg,
-            dead_time=dead_time)
+            dead_time=te_k)
         # 2) Inversions-NN (ein Durchlauf)
         nn_model = invert_direct(
             inv_model, inv_norm_stats, observed_data, times,
-            radius=radius, current=current, device=device,
-            dead_time=dead_time)
+            radius=r_k, current=c_k, device=device,
+            dead_time=te_k)
         t_el = time.time() - t0
 
         def _med_factor(sol):
@@ -1495,6 +1509,7 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
 
         res_k = {"seed": seed, "runtime_s": round(t_el, 1),
                  "model_class": model_class,
+                 "radius_m": r_k, "current_A": c_k, "t_excl_s": te_k,
                  "true_model": true_model.tolist(),
                  "nn_model": nn_model.tolist(),
                  "nn_median_factor": _med_factor(nn_model),
@@ -1508,7 +1523,8 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
             res_k["simpeg_peak_layer"] = int(np.argmax(simpeg_model))
         summary["models"].append(res_k)
         line = (f"Modell {k+1}/{n_reference_models} (seed {seed}, "
-                f"{model_class}): NN Faktor {res_k['nn_median_factor']:.2f}, "
+                f"{model_class}, R={r_k:.0f} m, I={c_k:.1f} A): "
+                f"NN Faktor {res_k['nn_median_factor']:.2f}, "
                 f"Peak {res_k['nn_peak_layer']} "
                 f"(wahr {res_k['true_peak_layer']})")
         if simpeg_model is not None:
@@ -1537,7 +1553,8 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
             "meta": {"created": datetime.now().isoformat(),
                      "n_reference_models": n_reference_models,
                      "seed_start": seed_start, "radius_m": radius,
-                     "current_A": current, "n_stacks": n_stacks,
+                     "current_A": current, "geometries": geoms,
+                     "n_stacks": n_stacks,
                      "noise": noise, "dead_time_s": dead_time,
                      "max_iter_simpeg": max_iter_simpeg,
                      "median_nn_factor": summary.get("median_nn_factor"),
@@ -1545,6 +1562,8 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
             "models": [{
                 "seed": mm["seed"], "model_class": mm["model_class"],
                 "runtime_s": mm["runtime_s"],
+                "radius_m": mm["radius_m"], "current_A": mm["current_A"],
+                "t_excl_s": mm["t_excl_s"],
                 "true_peak_layer": mm["true_peak_layer"],
                 "nn_peak_layer": mm["nn_peak_layer"],
                 "nn_median_factor": mm["nn_median_factor"],
@@ -1557,11 +1576,14 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
         import csv
         with open(base + "_review.csv", "w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["seed", "model_class", "runtime_s", "true_peak_layer",
+            w.writerow(["seed", "model_class", "radius_m", "current_A",
+                        "t_excl_s", "runtime_s", "true_peak_layer",
                         "nn_peak_layer", "nn_median_factor",
                         "simpeg_peak_layer", "simpeg_median_factor"])
             for r in review["models"]:
-                w.writerow([r["seed"], r["model_class"], r["runtime_s"],
+                w.writerow([r["seed"], r["model_class"], r["radius_m"],
+                            r["current_A"], f"{r['t_excl_s']:.3e}",
+                            r["runtime_s"],
                             r["true_peak_layer"], r["nn_peak_layer"],
                             f"{r['nn_median_factor']:.3f}",
                             r["simpeg_peak_layer"],
@@ -1594,8 +1616,9 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
             ax.plot(s, z, "r--", label="NN-Inv")
             ax.set_xscale("log")
             ax.invert_yaxis()
-            ax.set_title(f"seed {mm['seed']} ({mm['model_class']})",
-                         fontsize=9)
+            ax.set_title(f"seed {mm['seed']} ({mm['model_class']}, "
+                         f"R={mm['radius_m']:.0f} m, I={mm['current_A']:.1f} A)",
+                         fontsize=8)
             ax.set_xlabel("sigma (S/m)")
             ax.grid(True, alpha=0.3)
             ax.legend(fontsize=8)
