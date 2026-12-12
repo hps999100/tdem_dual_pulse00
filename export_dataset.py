@@ -29,6 +29,29 @@ if REPO_DIR:
 else:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# --- Stale-Guard: Skript MUSS aus dem git-Repo-Ordner gestartet werden ---
+# (sonst laufen alte Kopien aus Downloads/Caches unbemerkt; Caches sind CWD-relativ)
+import hashlib as _hl
+_SCRIPT = os.path.abspath(__file__)
+print(f"Skript: {_SCRIPT}")
+print(f"SHA1:   {_hl.sha1(open(_SCRIPT, 'rb').read()).hexdigest()[:12]}")
+try:
+    import subprocess as _sp
+    _head = _sp.run(["git", "rev-parse", "--short", "HEAD"],
+                     capture_output=True, text=True,
+                     cwd=os.path.dirname(_SCRIPT)).stdout.strip()
+    if _head:
+        print(f"git HEAD: {_head}")
+except Exception:
+    pass
+if not os.path.isdir(os.path.join(os.path.dirname(_SCRIPT), ".git")) \
+        and os.environ.get("TDEM_ALLOW_NONREPO") != "1":
+    raise SystemExit(
+        "STALE-GUARD: Skript liegt NICHT in einem git-Repo-Ordner:\n"
+        f"  {_SCRIPT}\n"
+        "Bitte 'git pull' im Repo-Ordner und das Skript AUS DEM REPO-ORDNER "
+        "starten (Caches sind CWD-relativ!). Ausnahme: TDEM_ALLOW_NONREPO=1.")
+# --- Ende Stale-Guard ---
 import main_clean_00 as m
 
 print(f"main_clean_00 geladen von: {m.__file__}")
