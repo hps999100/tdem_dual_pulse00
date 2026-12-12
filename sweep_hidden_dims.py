@@ -11,7 +11,9 @@ Getestet wird auf dem Hold-out-TESTSET (20 %, wurde nie trainiert):
   - angewendete Inversion: Median-Faktor vs. wahrem Modell auf
     n_inv_holdout Hold-out-Proben (echte SimPEG-Kurven, eigene Geometrie
     + Totzeit je Probe via invert_direct)
-  - zusaetzlich Floez-Check (tiefes Floez): Median-Faktor + Peak-Schicht
+  - Standardfaelle mit klaren Gewichten (eval_weights): Hold-out-Hintergrund
+    + Halbraum 0.01 S/m + 2-Schicht 0.01/0.1 ab 20 m (je SimPEG-Forward,
+    dann invert_direct); Score = gewichtetes geom. Mittel der Median-Faktoren
   plus Parameterzahl und Trainingszeit je Kandidat
 
 Empfehlung: kleinste Architektur innerhalb von `tolerance` (default 5 %)
@@ -43,7 +45,7 @@ import main_clean_00 as m
 # WICHTIG: Python importiert main_clean_00 aus dem Skript-Ordner. Wenn dort
 # eine alte Kopie liegt, fehlen Funktionen -> klarer Fehler statt Raetsel.
 print(f"main_clean_00 geladen von: {m.__file__}")
-for _fn in ("make_deep_floez_model", "train_inversion_mlp", "invert_direct",
+for _fn in ("train_inversion_mlp", "invert_direct",
             "generate_training_data_1d", "turnoff_exclusion_time"):
     if not hasattr(m, _fn):
         raise SystemExit(
@@ -59,6 +61,7 @@ SWEEP = {
     "batch_size": 128,
     "lr": 1e-3,
     "n_inv_holdout": 10,                   # Hold-out-Testproben fuers angewendete Inversion
+    "eval_weights": {"holdout": 0.6, "halfspace": 0.2, "twolayer": 0.2},  # Gewichte des Eval-Scores
     "tolerance": 0.05,                     # 5 % ueber bestem Test-RMSE
     # Kandidaten: breit-flach vs. tief-schmal (siehe Diskussion)
     "hidden_dims_list": [
@@ -127,22 +130,26 @@ def main():
     print(f"Eval auf {len(idx_inv)} Hold-out-Testproben "
           f"(20 %-Split, seed={SWEEP['seed']})")
 
-    # --- Floez-Check: tiefes Floez, EINMAL SimPEG-Forward ---
+    # --- Standard-Testmodelle: EINMAL SimPEG-Forward (gleiche Geometrie
+    # wie Phase-3-Benchmark; radius_test innen im Trainingsbereich geklemmt) ---
     radius_test = cfg.get("radius_test", 20.0)
     current_test = cfg.get("current_test", 5.0)
     if isinstance(cfg.get("radius"), (tuple, list)):
         radius_test = min(radius_test, 0.8 * cfg["radius"][1])
-    floez = m.make_deep_floez_model(
-        thicknesses,
-        z_top_m=cfg.get("test_floez_z_top", 60.0),
-        thickness_m=cfg.get("test_floez_thickness", 1.0),
-        sigma_zone=cfg.get("test_floez_sigma", 1.0),
-        sigma_background=cfg.get("test_floez_sigma_bg", 0.01),
-    )
-    floez_data = m.run_1d_tdem_forward(
-        thicknesses, floez, times, src_location, rx_location,
-        radius=radius_test, current=current_test)
-    t_excl_floez = m.turnoff_exclusion_time(radius_test, current_test)["t_excl"]
+    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
+    two_layer = np.full(n_layer, 0.01)
+    two_layer[int(np.searchsorted(zb, 20.0)):] = 0.1
+    std_models = {
+        "halfspace": np.full(n_layer, 0.01),   # Halbraum 0.01 S/m
+        "twolayer": two_layer,                 # 2-Schicht 0.01/0.1 ab 20 m
+    }
+    std_data = {
+        name: m.run_1d_tdem_forward(thicknesses, mod, times, src_location,
+                                    rx_location, radius=radius_test,
+                                    current=current_test)
+        for name, mod in std_models.items()
+    }
+    t_excl_test = m.turnoff_exclusion_time(radius_test, current_test)["t_excl"]
 
     rows = []
     loss_curves = []  # (train_losses, val_losses) je Kandidat fuer den Loss-Plot
@@ -163,13 +170,15 @@ def main():
         t_train = time.time() - t0
         loss_curves.append((losses, metrics["val_losses"]))
 
-        # Floez-Check (angewendete Inversion)
-        res = m.invert_direct(
-            model, norm_stats, floez_data, times,
-            radius=radius_test, current=current_test,
-            device=device, dead_time=t_excl_floez)
-        med_factor = float(10 ** np.median(
-            np.abs(np.log10(res) - np.log10(floez))))
+        # Standardfaelle (angewendete Inversion auf SimPEG-Forward-Kurven)
+        std_fac = {}
+        for name, mod in std_models.items():
+            r = m.invert_direct(
+                model, norm_stats, std_data[name], times,
+                radius=radius_test, current=current_test,
+                device=device, dead_time=t_excl_test)
+            std_fac[name] = float(10 ** np.median(
+                np.abs(np.log10(r) - np.log10(mod))))
 
         # angewendete Inversion auf dem Hold-out-Testset (echte SimPEG-Kurven,
         # eigene Geometrie + Totzeit je Probe)
@@ -186,6 +195,12 @@ def main():
         t_inv_ho = (time.time() - t0) / len(idx_inv)
         inv_med_holdout = float(np.median(inv_factors))
 
+        # gewichteter Eval-Score (geom. Mittel der Median-Faktoren, log-Raum)
+        w = SWEEP["eval_weights"]
+        eval_score = float(10 ** (
+            w["holdout"] * np.log10(inv_med_holdout)
+            + sum(w[k] * np.log10(std_fac[k]) for k in std_models)))
+
         row = {
             "hidden_dims": hd,
             "params": count_params(model),
@@ -196,17 +211,18 @@ def main():
             "train_s": round(t_train, 1),
             "inv_holdout_s": round(t_inv_ho, 3),
             "inv_median_factor_holdout": inv_med_holdout,
-            "inv_median_factor_floez": med_factor,
-            "inv_peak_layer": int(np.argmax(res)),
-            "floez_true_peak_layer": int(np.argmax(floez)),
+            "inv_median_factor_halfspace": std_fac["halfspace"],
+            "inv_median_factor_twolayer": std_fac["twolayer"],
+            "eval_score": eval_score,
         }
         rows.append(row)
         print(f"  params={row['params']}  test_rmse_log10_sigma="
               f"{row['test_rmse_log10_sigma']:.4f}  val="
               f"{row['val_rmse_log10_sigma']:.4f}  train={t_train:.0f}s")
-        print(f"  inversion hold-out: faktor={inv_med_holdout:.2f} "
-              f"({t_inv_ho:.3f}s/Probe) | floez: faktor={med_factor:.2f}, "
-              f"peak={int(np.argmax(res))} (wahr {int(np.argmax(floez))})")
+        print(f"  inversion: holdout={inv_med_holdout:.2f} "
+              f"halfspace={std_fac['halfspace']:.2f} "
+              f"twolayer={std_fac['twolayer']:.2f} "
+              f"-> score={eval_score:.2f} ({t_inv_ho:.3f}s/Probe)")
 
     # --- Auswertung: JSON + Plot + Empfehlung ---
     out_json = os.path.join(SWEEP["out_dir"], "sweep_results.json")
@@ -216,7 +232,7 @@ def main():
     import matplotlib.pyplot as plt
     params = [r["params"] for r in rows]
     test_rmse = [r["test_rmse_log10_sigma"] for r in rows]
-    inv_fac = [r["inv_median_factor_holdout"] for r in rows]
+    inv_fac = [r["eval_score"] for r in rows]
     labels = ["x".join(map(str, r["hidden_dims"])) for r in rows]
     fig, axes = plt.subplots(1, 3, figsize=(18, 5))
     ax = axes[0]
@@ -238,7 +254,7 @@ def main():
     ax.set_xscale("log")
     ax.set_xlabel("Parameterzahl (log)")
     ax.set_ylabel("Median-Faktor vs. wahrem Modell (1 = perfekt)")
-    ax.set_title(f"angewendete Inversion (Hold-out, {SWEEP['n_inv_holdout']} Proben)")
+    ax.set_title("angewendete Inversion (gewichteter Eval-Score, 1 = perfekt)")
     ax.grid(True, alpha=0.3)
     ax = axes[2]
     for r, (tr, va) in zip(rows, loss_curves):
@@ -258,18 +274,18 @@ def main():
     print(f"\nErgebnisse: {out_json} + sweep_hidden_dims.png")
 
     best = min(test_rmse)
-    best_inv = min(r["inv_median_factor_holdout"] for r in rows)
+    best_inv = min(r["eval_score"] for r in rows)
     tol = SWEEP["tolerance"]
     cands = [r for r in rows if r["test_rmse_log10_sigma"] <= best * (1 + tol)]
     rec = min(cands, key=lambda r: r["params"])
     print(f"\nBestes Test-RMSE log10(sigma): {best:.4f} | bester "
-          f"Hold-out-Inversions-Faktor: {best_inv:.2f}")
+          f"Eval-Score (gewichtet): {best_inv:.2f}")
     print(f"Empfehlung (kleinste Architektur innerhalb {tol:.0%} des besten "
           f"Test-RMSE): inv_hidden_dims={rec['hidden_dims']} "
           f"(params={rec['params']}, test_rmse="
           f"{rec['test_rmse_log10_sigma']:.4f}, "
-          f"inv_holdout_faktor={rec['inv_median_factor_holdout']:.2f}, "
-          f"floez_faktor={rec['inv_median_factor_floez']:.2f})")
+          f"eval_score={rec['eval_score']:.2f}, "
+          f"inv_holdout_faktor={rec['inv_median_factor_holdout']:.2f})")
     return rows, rec
 
 
