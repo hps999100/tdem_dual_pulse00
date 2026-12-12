@@ -45,6 +45,7 @@ import main_clean_00 as m
 # WICHTIG: Python importiert main_clean_00 aus dem Skript-Ordner. Wenn dort
 # eine alte Kopie liegt, fehlen Funktionen -> klarer Fehler statt Raetsel.
 print(f"main_clean_00 geladen von: {m.__file__}")
+import inspect
 for _fn in ("train_inversion_mlp", "invert_direct",
             "generate_training_data_1d", "turnoff_exclusion_time"):
     if not hasattr(m, _fn):
@@ -52,6 +53,16 @@ for _fn in ("train_inversion_mlp", "invert_direct",
             f"main_clean_00 ist veraltet ({m.__file__} hat kein '{_fn}'). "
             f"Bitte beide Dateien aktuell aus dem Repo nehmen (git pull) und "
             f"aus dem Repo-Ordner starten: python sweep_hidden_dims.py")
+_NEED_KW = {"train_inversion_mlp": ("train_noise", "n_stacks_train",
+                                    "noise_floor_k", "loss_type")}
+for _fn, _kws in _NEED_KW.items():
+    _miss = [k for k in _kws
+             if k not in inspect.signature(getattr(m, _fn)).parameters]
+    if _miss:
+        raise SystemExit(
+            f"main_clean_00 ist veraltet ({m.__file__}): '{_fn}' fehlt "
+            f"Parameter {_miss}. Bitte 'git pull' und aus dem Repo-Ordner "
+            f"starten.")
 
 SWEEP = {
     "n_samples": 10000,                    # Proben nur fuer den Sweep
@@ -60,6 +71,7 @@ SWEEP = {
     "epochs": 250,
     "batch_size": 1024,                    # grossere Batches = schnellere GPU-Auslastung
     "lr": 1e-3,
+    "loss_type": "rms",               # RMS-Loss sqrt(MSE) statt MSE (Kirkby & Miller 2026)
     "n_inv_holdout": 10,                   # Hold-out-Testproben fuers angewendete Inversion
     "eval_weights": {"holdout": 0.6, "halfspace": 0.2, "twolayer": 0.2},  # Gewichte des Eval-Scores
     "tolerance": 0.05,                     # 5 % ueber bestem Test-RMSE
@@ -188,6 +200,7 @@ def main():
             train_noise=SWEEP["train_noise"],
             n_stacks_train=SWEEP["n_stacks_train"],
             noise_floor_k=SWEEP["noise_floor_k"],
+            loss_type=SWEEP.get("loss_type", "mse"),
             checkpoint_file=os.path.join(SWEEP["out_dir"],
                                          f"ckpt_{tag}.pth"),
         )
@@ -289,7 +302,7 @@ def main():
         ax.plot(va, "--", alpha=0.6)
     ax.set_yscale("log")
     ax.set_xlabel("Epoche")
-    ax.set_ylabel("Loss (MSE, log)")
+    ax.set_ylabel(f"Loss ({SWEEP.get('loss_type', 'mse')}, log)")
     ax.set_title("Train-/Val-Loss je Kandidat\n(durchgezogen=train, gestrichelt=val)")
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=7)

@@ -20,8 +20,9 @@
 # 4. Darstellung/Umgang mit Unsicherheit (Rauschen/Konfidenz):
 #    - Daten-Unsicherheit ist analytisch bekannt (compute_noise_dt) ->
 #      Fehlerbalken im Daten-Plot, im JSON reporten
-#    - UMGESETZT: Ensemble (K Netze, versch. seeds, n_ensemble) -> Median +
-#      p16/p84 als Konfidenzband im Tiefenprofil + JSON-Export
+#    - UMGESETZT: MC-Dropout statt K-Ensemble (1 Netz, mc_dropout_n
+#      stochastische Durchlaeufe mit Dropout an) -> Median + p16/p84
+#      als Konfidenzband im Tiefenprofil + JSON-Export
 #    - UMGESETZT: Noise-Augmentation im Training (train_noise +
 #      n_stacks_train, on-the-fly geseeded auf die SimPEG-Kurven, plus
 #      Noise-Floor-Cut k*noise_dt) -> NN lernt verrauschte Feldkurven
@@ -41,6 +42,9 @@
 #    2026, ggag344): zusaetzlich zur Totzeit-Maske zufaellige Kanaele (auch
 #    gebuendelt am Ende = Rauschdecke) maskieren -> Netz lernt Umgang mit
 #    unvollstaendigen Feldkurven.
+# 9. Early Stopping strikt auf Validation + laengeres Training (Literatur:
+#    500-1000 Epochen, Plateau nach ~800 Epochen; derzeit feste Epochenzahl
+#    + best-epoch-Checkpoint ueber Validation).
 # =============================================================================
 # =============================================================================
 # REFERENZEN (ML/NN-Inversion & Surrogate fuer TDEM/AEM):
@@ -205,10 +209,14 @@ DEV_CONFIG = {
     # Phase 2: Inversions-NN trainieren (Kurve -> Untergrund)
     "inv_hidden_dims": [128, 128, 128, 128],      # DEV: schmal-tief gewinnt bei wenig Daten,
                                              # Sweep siehe sweep_hidden_dims.py
-    "n_ensemble": 5,                        # K Netze (versch. Seeds, gleicher Split)
+    "use_mc_dropout": True,                 # 1 Netz + mc_dropout_n stochastische
+                                             # Durchlaeufe (Dropout an) statt K-Ensemble
+    "mc_dropout_n": 32,                      # MC-Dropout-Durchlaeufe fuer p16/p84
     "epochs": 250,                           # Trainingsepochen
     "batch_size": 256,                        # Batch-Groesse (DEV klein)
     "lr": 1e-3,                              # Lernrate
+    "loss_type": "rms",                      # "rms" = sqrt(MSE) (Kirkby & Miller 2026:
+                                             # weniger Oszillationen) oder "mse"
 
     # Rauschen / Noise-Floor (FGM3D-Modell, SENSOR_BW_HZ oben; TODO 5/6):
     "train_noise": True,                     # Noise-Augmentation im Training:
@@ -274,10 +282,14 @@ FULL_CONFIG = {
 
     # Phase 2: Inversions-NN trainieren
     "inv_hidden_dims": [128, 128, 128, 128, 128, 128, 128, 128],      # FULL: 100k-Sweep -> tief-schmal (128x8) bester Eval-Score 2.90; reines Test-RMSE gewinnt 512x4 (0.735), angewendete Inversion aber 128x8
-    "n_ensemble": 5,                        # K Netze (versch. Seeds, gleicher Split)
+    "use_mc_dropout": True,                 # 1 Netz + mc_dropout_n stochastische
+                                             # Durchlaeufe (Dropout an) statt K-Ensemble
+    "mc_dropout_n": 32,                      # MC-Dropout-Durchlaeufe fuer p16/p84
     "epochs": 300,
     "batch_size": 2048,                       # grosszuegig auf der 4070 moeglich
     "lr": 2e-3,                             # Lernrate (linear mit Batch skaliert)
+    "loss_type": "rms",                      # "rms" = sqrt(MSE) (Kirkby & Miller 2026:
+                                             # weniger Oszillationen) oder "mse"
 
     # Rauschen / Noise-Floor (FGM3D-Modell, SENSOR_BW_HZ oben; TODO 5/6):
     "train_noise": True,                     # Noise-Augmentation im Training
@@ -943,7 +955,7 @@ def train_inversion_mlp(responses, models, times, n_model_params,
                         checkpoint_every=25,
                         checkpoint_file="tdem_inversion_checkpoint.pth",
                         train_noise=False, n_stacks_train=1024,
-                        noise_floor_k=3.0):
+                        noise_floor_k=3.0, loss_type="mse"):
     """Trainiert das End-to-End-Inversionsnetz (Kurve -> log10 sigma).
 
     Nutzt die (Kurve, Modell)-Paare aus Phase 1 (SimPEG-Forward)
@@ -957,6 +969,11 @@ def train_inversion_mlp(responses, models, times, n_model_params,
     bzw. unter der Rauschdecke (noise_floor_k * noise_dt) werden in den
     Features auf 0 gesetzt (normalisierter Raum) - Training und Inferenz
     sehen dieselbe Maske.
+
+    loss_type="rms": RMS-Loss sqrt(MSE) statt MSE - der Gradient wird durch
+    den Loss-Wert geteilt, grosse Einzelfehler werden relativ schwaecher
+    gewichtet -> weniger Oszillationen (Kirkby & Miller, GJI 247(1) 2026,
+    ggag344).
 
     Rueckgabe: model, train_losses, norm_stats, metrics
     (RMSE in log10-sigma-Raum je Partition; test = Hold-out)
@@ -1030,7 +1047,12 @@ def train_inversion_mlp(responses, models, times, n_model_params,
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=epochs)
-    criterion = nn.MSELoss()
+    if loss_type == "rms":
+        # RMS-Loss = sqrt(MSE) (Kirkby & Miller 2026): weniger Oszillationen
+        def criterion(pred, target):
+            return torch.sqrt(torch.mean((pred - target) ** 2) + 1e-12)
+    else:
+        criterion = nn.MSELoss()
     scaler = GradScaler("cuda")
 
     train_losses, val_losses = [], []
@@ -1107,6 +1129,27 @@ def train_inversion_mlp(responses, models, times, n_model_params,
     return model, train_losses, norm_stats, metrics
 
 
+def _inv_input_matrix(inv_norm, data, times, radius=None, current=None,
+                      dead_time=0.0, n_stacks=1024, noise_floor_k=3.0):
+    """Feature-Matrix (1, n_feat) fuer invert_direct / MC-Dropout - inkl.
+    Inferenz-Maske (Totzeit + Rauschdecke auf 0 im normalisierten Raum)."""
+    r_arr = np.array([radius], dtype=np.float64) if radius is not None else None
+    c_arr = np.array([current], dtype=np.float64) if current is not None else None
+    d_arr = np.asarray(data, dtype=np.float64)[None, :]
+    nd = (compute_noise_dt(times, n_stacks=n_stacks)
+          if noise_floor_k > 0.0 else None)
+    x_raw, mask = _build_inv_features(
+        d_arr, times, radii=r_arr, currents=c_arr,
+        noise_dt=nd, noise_floor_k=noise_floor_k, dead_time=dead_time,
+        return_mask=True)
+    x = (x_raw - inv_norm["mu_x"]) / inv_norm["std_x"]
+    n_times = len(times)
+    # Totzeit- + Rauschdecken-Kanaele auf 0 setzen (normalisierter Raum),
+    # identisch zum Training (train_noise)
+    x[0, :n_times][~mask[0]] = 0.0
+    return x
+
+
 def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
                   device="cuda", dead_time=0.0, sigma_bounds=(1e-4, 10.0),
                   n_stacks=1024, noise_floor_k=3.0):
@@ -1130,20 +1173,9 @@ def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
     Rueckgabe:
         sigma-Modell (n_layer,) in S/m
     """
-    r_arr = np.array([radius], dtype=np.float64) if radius is not None else None
-    c_arr = np.array([current], dtype=np.float64) if current is not None else None
-    d_arr = np.asarray(data, dtype=np.float64)[None, :]
-    nd = (compute_noise_dt(times, n_stacks=n_stacks)
-          if noise_floor_k > 0.0 else None)
-    x_raw, mask = _build_inv_features(
-        d_arr, times, radii=r_arr, currents=c_arr,
-        noise_dt=nd, noise_floor_k=noise_floor_k, dead_time=dead_time,
-        return_mask=True)
-    x = (x_raw - inv_norm["mu_x"]) / inv_norm["std_x"]
-    n_times = len(times)
-    # Totzeit- + Rauschdecken-Kanaele auf 0 setzen (normalisierter Raum),
-    # identisch zum Training (train_noise)
-    x[0, :n_times][~mask[0]] = 0.0
+    x = _inv_input_matrix(inv_norm, data, times, radius=radius,
+                          current=current, dead_time=dead_time,
+                          n_stacks=n_stacks, noise_floor_k=noise_floor_k)
     inv_model.eval()
     with torch.no_grad():
         with autocast("cuda"):
@@ -1152,15 +1184,52 @@ def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
     return np.clip(10 ** sigma_log, sigma_bounds[0], sigma_bounds[1])
 
 
+def invert_direct_mc_dropout(inv_model, inv_norm, data, times, radius=None,
+                             current=None, device="cuda", dead_time=0.0,
+                             sigma_bounds=(1e-4, 10.0), n_stacks=1024,
+                             noise_floor_k=3.0, n_mc=32):
+    """MC-Dropout-Inversion EINES Netzes: n_mc stochastische Durchlaeufe
+    (nur Dropout an, BatchNorm bleibt eval -> laufende Statistik; Eingabe
+    wird n_mc-fach getilt -> EIN gebatchter GPU-Durchlauf).
+
+    Rueckgabe: (median, p16, p84) in S/m - Quantile in log10-sigma (TODO 4).
+    """
+    x = _inv_input_matrix(inv_norm, data, times, radius=radius,
+                          current=current, dead_time=dead_time,
+                          n_stacks=n_stacks, noise_floor_k=noise_floor_k)
+    inv_model.eval()
+    for _mod in inv_model.modules():
+        if isinstance(_mod, nn.Dropout):
+            _mod.train()          # nur Dropout stochastisch schalten
+    with torch.no_grad():
+        with autocast("cuda"):
+            xb = torch.FloatTensor(x).to(device).repeat(int(n_mc), 1)
+            y = inv_model(xb)
+    inv_model.eval()
+    logS = y.cpu().numpy() * inv_norm["std_y"] + inv_norm["mu_y"]
+    logS = np.clip(logS, np.log10(sigma_bounds[0]), np.log10(sigma_bounds[1]))
+    return (10 ** np.median(logS, axis=0),
+            10 ** np.percentile(logS, 16, axis=0),
+            10 ** np.percentile(logS, 84, axis=0))
+
+
 def invert_direct_ensemble(inv_models, inv_norm, data, times, radius=None,
                            current=None, device="cuda", dead_time=0.0,
                            sigma_bounds=(1e-4, 10.0), n_stacks=1024,
-                           noise_floor_k=3.0):
-    """Ensemble-Inversion: K Netze (Liste), je ein Durchlauf (ms-schnell).
+                           noise_floor_k=3.0, n_mc=1):
+    """Unsicherheits-Inversion: (median, p16, p84) in S/m - Quantile in
+    log10-sigma (Median = Schaetzung, p16/p84 = Konfidenzband, TODO 4).
 
-    Rueckgabe: (median, p16, p84) in S/m - pro Schicht Quantile in log10-sigma.
-    Median = Schaetzung, p16/p84 = Konfidenzband (TODO 4).
+    n_mc > 1 mit EINEM Netz in der Liste -> MC-Dropout
+    (invert_direct_mc_dropout); sonst K-Ensemble ueber die Liste
+    (je ein Durchlauf, ms-schnell).
     """
+    if n_mc > 1 and len(inv_models) == 1:
+        return invert_direct_mc_dropout(
+            inv_models[0], inv_norm, data, times, radius=radius,
+            current=current, device=device, dead_time=dead_time,
+            sigma_bounds=sigma_bounds, n_stacks=n_stacks,
+            noise_floor_k=noise_floor_k, n_mc=n_mc)
     S = np.stack([invert_direct(mm, inv_norm, data, times, radius=radius,
                                 current=current, device=device,
                                 dead_time=dead_time, sigma_bounds=sigma_bounds,
@@ -1709,7 +1778,7 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
                             n_stacks=1024, noise=True, dead_time=0.0,
                             max_iter_simpeg=50, output_file=None, plot=True,
                             special_geoms=((80.0, 10.0), (10.0, 2.0)),
-                            noise_floor_k=3.0):
+                            noise_floor_k=3.0, n_mc=1):
     """Referenz-Vergleich: klassische SimPEG-Inversion vs. Inversions-NN.
 
     Fuer n_reference_models Testmodelle (erste Haelfte Floez, zweite Haelfte
@@ -1723,6 +1792,8 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
     mit special_geoms[0] bzw. [1] (default: (80 m, 10 A) und (10 m, 2 A));
     alle uebrigen wieder (radius, current). Totzeit t_excl wird pro Geometrie
     neu gerechnet (ausser special_geoms leer -> dead_time-PARAM).
+    n_mc > 1: MC-Dropout statt K-Ensemble (ein Netz, n_mc stochastische
+    Durchlaeufe) fuer Median + p16/p84.
     """
     import time
     src_location = np.array([0.0, 0.0, 0.5])
@@ -1775,7 +1846,8 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
         nn_model, nn_p16, nn_p84 = invert_direct_ensemble(
             inv_list, inv_norm_stats, observed_data, times,
             radius=r_k, current=c_k, device=device,
-            dead_time=te_k, n_stacks=n_stacks, noise_floor_k=noise_floor_k)
+            dead_time=te_k, n_stacks=n_stacks, noise_floor_k=noise_floor_k,
+            n_mc=n_mc)
         t_el = time.time() - t0
 
         def _med_factor(sol):
@@ -2094,11 +2166,14 @@ def run_pipeline(device="cuda"):
     # --- Phase 2: Inversions-NN trainieren ---
     # (models/responses/radii/currents kommen direkt aus Phase 1 - auch wenn
     #  sie aus dem JSON-Cache geladen wurden, liegt hier keine .npz vor)
-    n_ens = int(cfg.get("n_ensemble", 1))
+    use_mc = bool(cfg.get("use_mc_dropout", True))
+    n_ens = 1 if use_mc else int(cfg.get("n_ensemble", 1))
+    n_mc = int(cfg.get("mc_dropout_n", 32)) if (use_mc and n_ens == 1) else 1
     print(f"\n--- Phase 2: Inversions-NN-Training ({cfg['epochs']} Epochen, "
-          f"Ensemble K={n_ens}"
+          + (f"MC-Dropout n_mc={n_mc}" if n_mc > 1 else f"Ensemble K={n_ens}")
           + (", train_noise=True (Noise-Augmentation + Floor-Cut)"
-             if cfg.get("train_noise", False) else "") + ") ---")
+             if cfg.get("train_noise", False) else "")
+          + f", loss_type={cfg.get('loss_type', 'mse')}) ---")
     n_model_params = models.shape[1]
     n_time_channels = len(times)
 
@@ -2125,6 +2200,7 @@ def run_pipeline(device="cuda"):
             train_noise=cfg.get("train_noise", False),
             n_stacks_train=cfg.get("n_stacks_train", cfg.get("n_stacks", 1024)),
             noise_floor_k=cfg.get("noise_floor_k", 3.0),
+            loss_type=cfg.get("loss_type", "mse"),
             checkpoint_file=os.path.join(
                 run_dir, f"tdem_inversion_checkpoint_ens{k}.pth"),
         )
@@ -2233,7 +2309,7 @@ def run_pipeline(device="cuda"):
             radius=radius_test, current=current_test,
             device=device, dead_time=t_off["t_excl"],
             sigma_bounds=tuple(cfg["sigma_range"]),
-            n_stacks=n_stacks_b, noise_floor_k=nfk,
+            n_stacks=n_stacks_b, noise_floor_k=nfk, n_mc=n_mc,
         )
         # zusaetzlich verrauschte Variante (Feldrealitaet, geseeded)
         nn_model_noisy = None
@@ -2247,7 +2323,7 @@ def run_pipeline(device="cuda"):
                 radius=radius_test, current=current_test,
                 device=device, dead_time=t_off["t_excl"],
                 sigma_bounds=tuple(cfg["sigma_range"]),
-                n_stacks=n_stacks_b, noise_floor_k=nfk,
+                n_stacks=n_stacks_b, noise_floor_k=nfk, n_mc=n_mc,
             )
         # SimPEG-Referenz auf der Feld-Kurve (ggf. verrauscht)
         simpeg_model = None
@@ -2328,6 +2404,9 @@ def run_pipeline(device="cuda"):
         "inversion_rmse_log10_sigma": rmse,
         "inversion_net_metrics": metrics,
         "n_ensemble": n_ens,
+        "use_mc_dropout": use_mc,
+        "mc_dropout_n": n_mc if n_mc > 1 else None,
+        "loss_type": cfg.get("loss_type", "mse"),
         "ensemble_test_rmse_log10_sigma": [
             m["test_rmse_log10_sigma"] for m in metrics_list],
         "final_train_loss": losses[-1],
@@ -2410,6 +2489,7 @@ def run_pipeline(device="cuda"):
             n_stacks=cfg.get("n_stacks", 1024),
             noise_floor_k=cfg.get("noise_floor_k", 3.0),
             dead_time=t_off["t_excl"],
+            n_mc=n_mc,
             plot=True,
         )
         print(f"\nGesamtlaufzeit Referenz-Inversion: "

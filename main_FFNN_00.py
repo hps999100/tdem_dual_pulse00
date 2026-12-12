@@ -51,7 +51,8 @@ import inspect
 _NEED = {
     "run_1d_tdem_forward": (),
     "generate_training_data_1d": ("frac_realistic", "frac_anomaly"),
-    "train_inversion_mlp": ("train_noise", "n_stacks_train", "noise_floor_k"),
+    "train_inversion_mlp": ("train_noise", "n_stacks_train", "noise_floor_k",
+                            "loss_type"),
     "invert_direct": ("n_stacks", "noise_floor_k"),
     "compute_noise_dt": (),
     "turnoff_exclusion_time": (),
@@ -103,6 +104,7 @@ DEV_CONFIG = {
     # Phase 2: one-pass Inversions-NN (nur fuer Warm-Start, 1 Mitglied)
     "inv_hidden_dims": [128, 128, 128, 128],
     "epochs": 250, "batch_size": 256, "lr": 1e-3,
+    "loss_type": "rms",   # RMS-Loss sqrt(MSE) statt MSE (Kirkby & Miller 2026: weniger Oszillationen)
     "train_noise": True, "n_stacks_train": (256.0, 4096.0),
     # Phase 3/4: FFNN-Schleife
     "noise_floor_k": 3.0, "n_stacks": 1024,
@@ -151,7 +153,7 @@ FULL_CONFIG = {
     "radius_test": 20.0, "current_test": 5.0,
     "test_geometries": [(20.0, 5.0), (50.0, 5.0)],   # FULL: 20 m UND 50 m, jeweils I=5 A (DEV-vergleichbar)
     "inv_hidden_dims": [128] * 8,
-    "epochs": 300, "batch_size": 2048, "lr": 2e-3,
+    "epochs": 300, "batch_size": 2048, "lr": 2e-3, "loss_type": "rms",
     "train_noise": True, "n_stacks_train": (256.0, 4096.0),
     "noise_floor_k": 3.0, "n_stacks": 1024,
     "n_starts": 16, "n_iter": 300, "inv_lr": 0.05,
@@ -957,7 +959,7 @@ def main():
         radii=radii, currents=currents, seed=cfg["seed"],
         split=tuple(cfg["split"]),
         train_noise=cfg["train_noise"], n_stacks_train=cfg["n_stacks_train"],
-        noise_floor_k=cfg["noise_floor_k"],
+        noise_floor_k=cfg["noise_floor_k"], loss_type=cfg.get("loss_type", "mse"),
         checkpoint_file=os.path.join(run_dir, "tdem_inversion_checkpoint.pth"))
     torch.save(inv_model.state_dict(),
                os.path.join(run_dir, "inversion_mlp_final.pth"))
