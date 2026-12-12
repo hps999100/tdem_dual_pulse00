@@ -114,6 +114,9 @@ DEV_CONFIG = {
                                  # lang nicht um early_stop_tol sinkt
     "early_stop_tol": 1e-4,      # rel. Verbesserungsschwelle fuer Early Stop
     "ffnn_optimizer": "nadam",  # "nadam" (Nesterov) oder "adam" in der FFNN-Schleife
+    "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,  # Beta-Schedule der Reg
+    # (wie SimPEG BetaSchedule: eff. alpha_x startet bei beta0*0.02=1.0 wie
+    #  SimPEG und kuehlt auf 0.02 ab -> harte Spruenge in der Spaetphase)
     "n_check_forward": 5,     # Validierung torch-FF vs SimPEG
     # Benchmark
     "benchmark_noise": True,
@@ -137,6 +140,7 @@ FULL_CONFIG = {
     "reg_alpha_x": 0.02, "reg_alpha_s": 0.001, "w_clip": 1e4,
     "n_benchmark_random": 7, "early_stop_patience": 40, "early_stop_tol": 1e-4,
     "ffnn_optimizer": "nadam",
+    "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,
     "n_check_forward": 5,
     "benchmark_noise": True,
     "klassische_inversion": True, "max_iter_simpeg": 150,
@@ -343,7 +347,8 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
                      lr=0.05, reg_alpha_x=0.02, reg_alpha_s=0.001, w_clip=1e4,
                      m0_warm=None, seed=42, m_ref_log10=-2.0,
                      early_stop_patience=40, early_stop_tol=1e-4,
-                     optimizer="nadam"):
+                     optimizer="nadam", beta0=50.0, beta_cooling=0.97,
+                     beta_min=1.0):
     """ FFNN-Inversion fuer M Sondierungen GLEICHER Geometrie in EINEM GPU-Batch.
 
     datas: (M, n_times) dB/dt. Alle M*n_starts Starts laufen parallel als eine
@@ -404,13 +409,16 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
     dobs_rep = dobs_t.repeat_interleave(S, dim=0)
     wsum_rep = w_rep.sum(dim=1).clamp_min(1e-30)
     for it in range(n_iter):
+        # Beta-Schedule wie SimPEG (BetaSchedule): erst stark glaetten (grosses
+        # beta_t), dann abkuehlen -> harte Spruenge kommen in der Spaetphase raus
+        beta_t = max(beta_min, beta0 * beta_cooling ** it)
         opt.zero_grad()
         dpred = ff_forward_torch(mv * LN10, C)       # (M*S, n_times) - ein FF-Batch
         res = torch.log10(dpred.abs() + 1e-300) - dobs_rep
         loss_d_all = (w_rep * res ** 2).sum(dim=1) / wsum_rep   # (M*S,)
         loss_d = loss_d_all.mean()
-        loss_r = (reg_alpha_s * (mv - m_ref) ** 2).mean() \
-            + reg_alpha_x * (torch.diff(mv, dim=1) ** 2).mean()
+        loss_r = beta_t * ((reg_alpha_s * (mv - m_ref) ** 2).mean()
+                           + reg_alpha_x * (torch.diff(mv, dim=1) ** 2).mean())
         loss = loss_d + loss_r
         loss.backward()
         opt.step()
@@ -427,7 +435,7 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
             break
         if (it + 1) % 50 == 0 or it == 0:
             print(f"    FFNN-Batch iter {it+1}/{n_iter}: Misfit(log, Mittel "
-                  f"ueber {M*S} Starts)={hist[-1]:.4f}")
+                  f"ueber {M*S} Starts)={hist[-1]:.4f}, beta={beta_t:.2f}")
     runtime = time.time() - t0
     with torch.no_grad():
         dpred = ff_forward_torch(mv * LN10, C)
@@ -531,7 +539,10 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   w_clip=cfg["w_clip"], seed=cfg["seed"],
                   early_stop_patience=cfg.get("early_stop_patience", 40),
                   early_stop_tol=cfg.get("early_stop_tol", 1e-4),
-                  optimizer=cfg.get("ffnn_optimizer", "nadam"))
+                  optimizer=cfg.get("ffnn_optimizer", "nadam"),
+                  beta0=cfg.get("beta0", 50.0),
+                  beta_cooling=cfg.get("beta_cooling", 0.97),
+                  beta_min=cfg.get("beta_min", 1.0))
     print(f"  FFNN kalt: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")
     r_cold = invert_ffnn_multi(C, datas, times, radius_test, current_test,
                               device, m0_warm=None, **common)
