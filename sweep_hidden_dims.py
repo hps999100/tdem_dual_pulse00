@@ -139,6 +139,7 @@ def main():
     t_excl_floez = m.turnoff_exclusion_time(radius_test, current_test)["t_excl"]
 
     rows = []
+    loss_curves = []  # (train_losses, val_losses) je Kandidat fuer den Loss-Plot
     for hd in SWEEP["hidden_dims_list"]:
         tag = "x".join(str(h) for h in hd)
         print(f"\n=== inv_hidden_dims={hd} ===")
@@ -154,6 +155,7 @@ def main():
                                          f"ckpt_{tag}.pth"),
         )
         t_train = time.time() - t0
+        loss_curves.append((losses, metrics["val_losses"]))
 
         # Floez-Check (angewendete Inversion)
         res = m.invert_direct(
@@ -210,7 +212,7 @@ def main():
     test_rmse = [r["test_rmse_log10_sigma"] for r in rows]
     inv_fac = [r["inv_median_factor_holdout"] for r in rows]
     labels = ["x".join(map(str, r["hidden_dims"])) for r in rows]
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
     ax = axes[0]
     ax.scatter(params, test_rmse, s=80, c="tab:blue")
     for p, e, lab in zip(params, test_rmse, labels):
@@ -232,6 +234,17 @@ def main():
     ax.set_ylabel("Median-Faktor vs. wahrem Modell (1 = perfekt)")
     ax.set_title(f"angewendete Inversion (Hold-out, {SWEEP['n_inv_holdout']} Proben)")
     ax.grid(True, alpha=0.3)
+    ax = axes[2]
+    for r, (tr, va) in zip(rows, loss_curves):
+        lab = "x".join(map(str, r["hidden_dims"]))
+        ax.plot(tr, label=lab)
+        ax.plot(va, "--", alpha=0.6)
+    ax.set_yscale("log")
+    ax.set_xlabel("Epoche")
+    ax.set_ylabel("Loss (MSE, log)")
+    ax.set_title("Train-/Val-Loss je Kandidat\n(durchgezogen=train, gestrichelt=val)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=7)
     fig.suptitle("inv_hidden_dims-Sweep (fester seed/split)")
     fig.tight_layout()
     fig.savefig(os.path.join(SWEEP["out_dir"], "sweep_hidden_dims.png"),
