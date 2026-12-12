@@ -699,9 +699,10 @@ def _draw_model_panel(ax, e, thicknesses, focus=None):
     """ Ein Benchmark-Modell als Tiefenprofil-Panel: wahr / NN one-pass /
     FFNN warm (+ p16/p84-Band aus den Multi-Starts) / SimPEG.
     focus=(top, bottom): Bereich ausserhalb des Fokus-Fensters grau schattieren. """
+    zbot = -(float(np.sum(thicknesses)) + 50.0)  # Profilende wie _model_to_depth_profile
     if focus is not None and focus[1] < 1e8:
         ax.axhspan(-focus[0], 0.0, color="grey", alpha=0.15)
-        ax.axhspan(-focus[1], -1e4, color="grey", alpha=0.15)
+        ax.axhspan(-focus[1], zbot, color="grey", alpha=0.15)
     z, s = m._model_to_depth_profile(np.array(e["true_model"]), thicknesses)
     ax.plot(s, z, "k-", lw=2.5, label="wahr")
     z, s = m._model_to_depth_profile(np.array(e["nn_model"]), thicknesses)
@@ -717,6 +718,9 @@ def _draw_model_panel(ax, e, thicknesses, focus=None):
         ax.plot(s, z, "b:", lw=1.5, label="SimPEG")
     ax.set_xscale("log")
     ax.invert_yaxis()
+    # Achse auf die reale Modelltiefe begrenzen (sonst zieht die graue Schattierung
+    # frueher bis -1e4 die y-Achse auf 10 km, obwohl das Modell nur ~258 m tief ist)
+    ax.set_ylim(5.0, zbot * 1.03)
     ax.set_xlabel("sigma (S/m)")
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=7)
