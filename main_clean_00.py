@@ -13,6 +13,8 @@
 #    (Zeit + dB/dt-Spalten, ggf. mehrere Stationen/Dateien je Lauf) plus
 #    Geometrie (Loop-Radius, Strom) -> invert_direct auf die Kurve;
 #    Totzeit-Kanaele (t < t_excl) dabei maskieren.
+#    Bei vielen Stationen: Batch-Variante von invert_direct (alle Kurven
+#    als Matrix in EINEN GPU-Durchlauf) statt einzeln pro Station.
 # =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
