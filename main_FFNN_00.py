@@ -634,7 +634,7 @@ def invert_direct_bestof_multi(C, inv_model, inv_norm, datas, times,
     torch.manual_seed(int(seed))          # reproduzierbar
     inv_model.eval()
     for _mod in inv_model.modules():
-        if isinstance(_mod, nn.Dropout):
+        if isinstance(_mod, torch.nn.Dropout):
             _mod.train()                 # nur Dropout stochastisch, BN bleibt eval
     t0 = time.time()
     with torch.no_grad():
