@@ -234,7 +234,23 @@ def main():
         te = float(m.turnoff_exclusion_time(r, i)["t_excl"])
         nd = m.compute_noise_dt(times, n_stacks=cfg["n_stacks"])
         print(f"  Totzeit t_excl={te*1e6:.1f} us; Konstanten dtype={C['C0s'].dtype}")
-        chunk = int(cfg["chunk_stations"])
+        # VRAM-adaptives Chunking: autograd behaelt im rTE-Loop ~4.5 Tensoren
+        # der Groesse (B, n_layer, n_freq, n_ul) pro Trajektorie (~11 MB fp32).
+        # chunk so waehlen, dass B = chunk*n_starts in den freien VRAM passt.
+        el = 8 if C["C0s"].dtype == torch.complex64 else 16
+        per_traj = n_layer * C["freqs"].shape[0] * C["lambs"].shape[0] * el * 4.5
+        if device == "cuda":
+            free, _tot = torch.cuda.mem_get_info()
+            b_max = max(1, int(0.55 * free / per_traj))
+        else:
+            b_max = 4096
+        chunk = max(1, min(int(cfg["chunk_stations"]),
+                           b_max // max(1, int(cfg["n_starts"]))))
+        print(f"  Chunk-Groesse adaptiv: {chunk} Stationen "
+              f"(B={chunk * int(cfg['n_starts'])} Trajektorien, "
+              f"~{chunk * int(cfg['n_starts']) * per_traj / 1e9:.2f} GB autograd, "
+              f"frei {free / 1e9:.1f} GB)" if device == "cuda" else
+              f"  Chunk-Groesse: {chunk} Stationen (CPU)")
         for c0 in range(0, len(idxs), chunk):
             idc = idxs[c0:c0 + chunk]
             datas_c = datas[idc]
