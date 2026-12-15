@@ -518,6 +518,7 @@ def main():
               f"{np.median(facs_f):.2f}  ({len(facs)} Stationen)")
 
     # --- Plots: Profile (p16/p84-Band + best) + Datenfit (erste Stationen) ---
+    import matplotlib               # explizit, sonst NameError bei get_backend() unten
     import matplotlib.pyplot as plt
     ftop, fbot = cfg["focus_top_m"], cfg["focus_bottom_m"]
     zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
