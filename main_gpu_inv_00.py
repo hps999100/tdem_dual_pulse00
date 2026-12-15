@@ -524,9 +524,16 @@ def main():
 
     def _prof(ax, r):
         z, s = m._model_to_depth_profile(np.array(r["sigma_best"]), thicknesses)
-        ax.fill_betweenx(-z, r["p16"], r["p84"], color="tab:red", alpha=0.25,
+        # p16/p84 sind pro Schicht (n_layer) -> auf das Stufenprofil (2*n_layer) mappen
+        _, p16p = m._model_to_depth_profile(np.array(r["p16"]), thicknesses)
+        _, p84p = m._model_to_depth_profile(np.array(r["p84"]), thicknesses)
+        ax.fill_betweenx(-z, p16p, p84p, color="tab:red", alpha=0.25,
                         label="p16-p84")
         ax.plot(s, -z, "r-", lw=1.8, label="GPU-Inv (best of starts)")
+        if r.get("true_model") is not None:
+            zt, st = m._model_to_depth_profile(np.array(r["true_model"]),
+                                               thicknesses)
+            ax.plot(st, -zt, "k-", lw=1.2, label="wahres Modell")
         if fbot < 1e8:
             zbot = -(zb[-1] + 50.0)
             ax.axhspan(-ftop, 0.0, color="grey", alpha=0.15)
