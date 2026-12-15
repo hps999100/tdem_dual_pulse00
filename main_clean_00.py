@@ -2528,7 +2528,6 @@ def run_pipeline(device="cuda"):
             noise_floor_k=cfg.get("noise_floor_k", 3.0),
             dead_time=t_off["t_excl"],
             n_mc=n_mc,
-            seed=cfg.get("seed", 42),
             plot=True,
         )
         print(f"\nGesamtlaufzeit Referenz-Inversion: "
