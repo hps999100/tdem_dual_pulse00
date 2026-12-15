@@ -93,6 +93,10 @@ CFG = {
     "ffnn_json": None,           # oder: ffnn_results.json eines FFNN-Laufs
     "out": os.path.join("tdem_results", "gpu_inv"),
     "radius": 50.0, "current": 5.0,   # nur fuer --stations ohne Geometrie-Spalten
+    "synth_n": 0,                    # >0: N synthetische Stationen bei fester Geometrie (radius/current)
+                                     #     erzeugen/laden (Cache wie im FFNN) und invertieren
+    "frac_realistic_train": 0.60, "frac_anomaly_train": 0.05,
+    "frac_jumpy_train": 0.10,        # Modell-Mix wie im FFNN-Training
 }
 
 _UNIT_FACTOR = {"t/s": 1.0, "nt/s": 1e9, "pt/s": 1e12, "mt/s": 1e3,
@@ -181,6 +185,9 @@ def main():
     ap.add_argument("--ffnn-json", default=None,
                     help="ffnn_results.json: FFNN-Benchmark-Kurven als Stationen uebernehmen "
                          "(inkl. true_model -> Faktor-Vergleich vs GPU-Inv)")
+    ap.add_argument("--synth", type=int, default=None,
+                    help="N synthetische Stationen bei fester Geometrie (radius/current): "
+                         "Cache lesen wenn vorhanden, sonst via SimPEG erstellen (wie FFNN)")
     ap.add_argument("--radius", type=float, default=None, help="Loop-Radius (m); Default aus CFG")
     ap.add_argument("--current", type=float, default=None, help="Sendestrom (A); Default aus CFG")
     ap.add_argument("--out", default=None, help="Ausgabepraefix; Default aus CFG")
@@ -203,6 +210,7 @@ def main():
     if args.out is None: args.out = cfg.get("out", os.path.join("tdem_results", "gpu_inv"))
     if args.stations is None: args.stations = cfg.get("stations")
     if args.ffnn_json is None: args.ffnn_json = cfg.get("ffnn_json")
+    if args.synth is None: args.synth = int(cfg.get("synth_n", 0) or 0)
     for k, v in (("n_stacks", args.n_stacks), ("n_iter", args.n_iter),
                  ("n_starts", args.n_starts), ("reg_type", args.reg_type),
                  ("reg_alpha_x", args.reg_alpha_x), ("ff_dtype", args.ff_dtype),
@@ -227,7 +235,33 @@ def main():
     rx_location = np.array([0.0, 0.0, 0.5])
 
     true_models = None
-    if args.ffnn_json:
+    if args.synth:
+        # N synthetische Stationen bei FESTER Geometrie (eine Gruppe -> max. Batch).
+        # Cache-Datei eigens (mit Geometrie im Namen), damit der FFNN-Trainings-
+        # Cache (Radius-Bereich) nicht ueberschrieben wird. generate_training_data_1d
+        # liest den Cache bei passendem Header, sonst neu via SimPEG + speichert.
+        n_synth = int(args.synth)
+        cache_json = os.path.join(
+            "tdem_results",
+            f"synth_data_n{n_synth}_s{cfg['seed']}_sig{cfg['sigma_range'][0]:g}-"
+            f"{cfg['sigma_range'][1]:g}_r{args.radius:g}_i{args.current:g}.json")
+        models_s, responses_s, radii_s, currents_s = m.generate_training_data_1d(
+            n_samples=n_synth, times=times,
+            src_location=src_location, rx_location=rx_location,
+            thicknesses=thicknesses, sigma_range=tuple(cfg["sigma_range"]),
+            radius=float(args.radius), current=float(args.current),
+            n_workers=None, seed=cfg["seed"], cache_json=cache_json,
+            frac_realistic=cfg.get("frac_realistic_train", 0.60),
+            frac_anomaly=cfg.get("frac_anomaly_train", 0.05),
+            frac_jumpy=cfg.get("frac_jumpy_train", 0.10))
+        t_field = times
+        datas_field = np.asarray(responses_s)
+        radii = np.asarray(radii_s); currents = np.asarray(currents_s)
+        names = [f"synth{j}" for j in range(len(models_s))]
+        true_models = list(models_s)
+        print(f"Synth-Stationen: {len(models_s)} bei R={args.radius:g} m, "
+              f"I={args.current:g} A (Cache: {os.path.basename(cache_json)})")
+    elif args.ffnn_json:
         # Benchmark-Kurven aus ffnn_results.json als "Stationen" uebernehmen
         fj = json.load(open(args.ffnn_json, encoding="utf-8"))
         fcfg = fj.get("config", {})
@@ -250,7 +284,7 @@ def main():
               f"({len(names)} Kurven, {len(bench)} Geometrien)")
     else:
         if not args.stations:
-            ap.error("--stations oder --ffnn-json angeben")
+            ap.error("--stations, --ffnn-json oder --synth angeben")
         print(f"Lese Stationen: {args.stations} ...")
         t_field, datas_field, radii, currents, names = read_stations(
             args.stations, args.radius, args.current)
