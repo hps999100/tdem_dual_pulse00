@@ -24,6 +24,8 @@ Ausgabe --out: <out>.json (Config + Ergebnis je Station) + <out>.npz
 (models, p16, p84, datas, dpred, radii, currents) + Plots (Profile, Datenfit).
 
 Aufruf:  python main_gpu_inv_00.py --stations daten/stationen.csv --out tdem_results/gpu_inv
+         python main_gpu_inv_00.py --ffnn-json tdem_results/.../ffnn_results.json \
+              --out tdem_results/gpu_inv_bench   # FFNN-Benchmark-Kurven als Stationen
 """
 import argparse
 import json
@@ -168,8 +170,11 @@ def read_stations(path, default_radius, default_current):
 def main():
     import torch
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stations", required=True,
+    ap.add_argument("--stations", default=None,
                     help="CSV/TXT (t + dB/dt je Station) ODER Verzeichnis (eine Datei pro Station)")
+    ap.add_argument("--ffnn-json", default=None,
+                    help="ffnn_results.json: FFNN-Benchmark-Kurven als Stationen uebernehmen "
+                         "(inkl. true_model -> Faktor-Vergleich vs GPU-Inv)")
     ap.add_argument("--radius", type=float, default=50.0, help="Loop-Radius (m), falls nicht je Station")
     ap.add_argument("--current", type=float, default=5.0, help="Sendestrom (A), falls nicht je Station")
     ap.add_argument("--out", default=os.path.join("tdem_results", "gpu_inv"))
@@ -209,9 +214,34 @@ def main():
     src_location = np.array([0.0, 0.0, 0.5])
     rx_location = np.array([0.0, 0.0, 0.5])
 
-    print(f"Lese Stationen: {args.stations} ...")
-    t_field, datas_field, radii, currents, names = read_stations(
-        args.stations, args.radius, args.current)
+    true_models = None
+    if args.ffnn_json:
+        # Benchmark-Kurven aus ffnn_results.json als "Stationen" uebernehmen
+        fj = json.load(open(args.ffnn_json, encoding="utf-8"))
+        fcfg = fj.get("config", {})
+        times = np.logspace(-5, np.log10(float(fcfg.get("t_max_s", cfg["t_max_s"]))),
+                            int(fcfg.get("n_times", cfg["n_times"])))
+        bench = fj.get("benchmarks") or {"benchmark": fj.get("benchmark", [])}
+        names, dlist, radii, currents, true_models = [], [], [], [], []
+        for gkey, entries in bench.items():
+            for e in entries:
+                names.append(f"{gkey}|{e.get('name', '?')}")
+                dlist.append(np.asarray(e["data"], dtype=np.float64))
+                radii.append(float(e["radius_m"]))
+                currents.append(float(e["current_A"]))
+                true_models.append(np.asarray(e["true_model"], dtype=np.float64)
+                                   if e.get("true_model") is not None else None)
+        t_field = times                      # schon Modell-Zeiten -> Interp = identity
+        datas_field = np.array(dlist)
+        radii = np.array(radii); currents = np.array(currents)
+        print(f"Lese Stationen aus FFNN-Results: {args.ffnn_json} "
+              f"({len(names)} Kurven, {len(bench)} Geometrien)")
+    else:
+        if not args.stations:
+            ap.error("--stations oder --ffnn-json angeben")
+        print(f"Lese Stationen: {args.stations} ...")
+        t_field, datas_field, radii, currents, names = read_stations(
+            args.stations, args.radius, args.current)
     N = datas_field.shape[0]
     print(f"  {N} Stationen, {len(t_field)} Feld-Zeiten "
           f"({t_field[0]:.2e}..{t_field[-1]:.2e} s)")
@@ -286,6 +316,19 @@ def main():
                 grad_checkpoint=cfg["grad_checkpoint"],
                 save_on_cpu=cfg["save_on_cpu"])
             for j, rj in zip(idc, res):
+                fac = fac_f = None
+                if true_models is not None and true_models[j] is not None:
+                    tm = true_models[j]
+                    fac = float(10 ** np.median(np.abs(
+                        np.log10(rj["sigma_best"]) - np.log10(tm))))
+                    zb_ = np.concatenate(([0.0], np.cumsum(thicknesses)))
+                    zc_ = np.append(0.5 * (zb_[:-1] + zb_[1:]),
+                                   zb_[-1] + thicknesses[-1])
+                    fm_ = (zc_ > cfg["focus_top_m"]) & (zc_ < cfg["focus_bottom_m"])
+                    if fm_.any():
+                        fac_f = float(10 ** np.median(np.abs(
+                            np.log10(rj["sigma_best"][fm_])
+                            - np.log10(tm[fm_]))))
                 with torch.no_grad():
                     dpred = ff.ff_forward_torch(
                         torch.as_tensor(
@@ -303,6 +346,10 @@ def main():
                     "data": datas[j].tolist(),
                     "dpred": dpred.cpu().numpy()[0].tolist(),
                     "noise_dt": nd.tolist(),
+                    "true_model": (true_models[j].tolist()
+                                   if true_models is not None
+                                   and true_models[j] is not None else None),
+                    "factor": fac, "factor_focus": fac_f,
                 })
         print(f"  Geometrie fertig ({time.time() - t0:.1f} s kum.)")
 
@@ -313,6 +360,10 @@ def main():
                    "total_runtime_s": round(time.time() - t0, 1),
                    "stations": results}, f, indent=2, default=str)
     out_npz = args.out + ".npz"
+    kw = {}
+    if true_models is not None:
+        kw["true_models"] = np.array([r["true_model"] for r in results],
+                                    dtype=object)
     np.savez_compressed(
         out_npz,
         models=np.array([r["sigma_best"] for r in results]),
@@ -323,10 +374,18 @@ def main():
         radii=np.array([r["radius_m"] for r in results]),
         currents=np.array([r["current_A"] for r in results]),
         names=np.array([r["name"] for r in results]),
-        thicknesses=thicknesses, times=times)
+        thicknesses=thicknesses, times=times, **kw)
     print(f"\nGespeichert: {out_json} + {out_npz} "
           f"({len(results)} Stationen in {time.time() - t0:.1f} s, "
           f"~{(time.time() - t0) / max(len(results), 1) * 1e3:.1f} ms/Station)")
+    if true_models is not None and any(tm is not None for tm in true_models):
+        facs = [r["factor"] for r in results if r.get("factor") is not None]
+        facs_f = [r["factor_focus"] for r in results
+                  if r.get("factor_focus") is not None]
+        print(f"GPU-Inv vs true_model: Median Faktor gesamt = "
+              f"{np.median(facs):.2f} | Fokus "
+              f"{cfg['focus_top_m']:.0f}-{cfg['focus_bottom_m']:.0f} m = "
+              f"{np.median(facs_f):.2f}  ({len(facs)} Stationen)")
 
     # --- Plots: Profile (p16/p84-Band + best) + Datenfit (erste Stationen) ---
     import matplotlib.pyplot as plt
