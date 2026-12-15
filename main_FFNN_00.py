@@ -149,6 +149,8 @@ DEV_CONFIG = {
     "ffnn_do_hybrid": True,  # FFNN kurz (ffnn_hybrid_iter) ab best-of-N warm start
     "ffnn_hybrid_iter": 30,
     "simpeg_alpha_x": 0.02,  # faire SimPEG-Referenz (0.02 wie FFNN; 1.0 = alt)
+    "grad_checkpoint": False, # rTE-Chunks per Recompute im Backward (spart ~3-4x VRAM, ~1.3x Zeit)
+    "save_on_cpu": False,     # Activations in CPU-RAM auslagern (spart VRAM, ~2x Zeit)
     "inv_lr": 0.05,          # Lernrate im log10-sigma-Raum
     "reg_alpha_x": 0.02,      # Glaettung (log10-sigma-Differenzen) - sehr klein: fast reiner
                                # Misfit, sonst plattiert das Modell (wenig Sensitivitaet in der Tiefe)
@@ -203,6 +205,8 @@ FULL_CONFIG = {
     "ffnn_do_hybrid": True,  # FFNN kurz (ffnn_hybrid_iter) ab best-of-N warm start
     "ffnn_hybrid_iter": 30,
     "simpeg_alpha_x": 0.02,  # faire SimPEG-Referenz (0.02 wie FFNN; 1.0 = alt)
+    "grad_checkpoint": False, # rTE-Chunks per Recompute im Backward (spart ~3-4x VRAM, ~1.3x Zeit)
+    "save_on_cpu": False,     # Activations in CPU-RAM auslagern (spart VRAM, ~2x Zeit)
     "reg_alpha_x": 0.02, "reg_alpha_s": 0.0, "w_clip": 1e4,
     "ffnn_chan_weight": "equal",  # Kanalgewichtung im FFNN-Misfit: "equal" oder "snr2"
     "n_benchmark_random": 3, "early_stop_patience": 25, "early_stop_tol": 5e-4,
@@ -286,7 +290,7 @@ def extract_forward_constants(sim, device, dtype="complex128"):
     return C
 
 
-def rTE_forward_torch(m_ln, C):
+def rTE_forward_torch(m_ln, C, grad_checkpoint=False):
     """ Port von geoana.kernels._rTE_forward nach torch, vektorisiert ueber Batch.
 
     m_ln: (B, n_layer) natürlicher Logarithmus von sigma (SimPEG-Modellraum,
@@ -301,8 +305,8 @@ def rTE_forward_torch(m_ln, C):
     cdt = C["C0s"].dtype                # complex128 (exakt) / complex64 (schnell)
     el = torch.empty((), dtype=cdt).element_size()   # 16 / 8 Bytes je Element
     chunk = max(1, min(n_freq, int(1.5e8 // max(1.0, B * n_layer * n_ul * el))))
-    parts = []
-    for s in range(0, n_freq, chunk):
+    def _chunk(s):
+        # ein Frequenz-Chunk: (B, n_layer, cf, n_ul)-Zwischenstufen
         w = omega[s:s + chunk]                          # (cf,)
         cf = w.shape[0]
         sig_c = sig[:, :, None].expand(B, n_layer, cf).to(cdt)
@@ -315,17 +319,27 @@ def rTE_forward_torch(m_ln, C):
             Yk, tk = Y[:, k], tanh_[:, k]
             Yh = Yk * (Yh + Yk * tk) / (Yk + Yh * tk)
         Y0 = C["lambs"][None, :] / (1j * w * mu0)[:, None]   # (cf, n_ul)
-        parts.append((Y0[None] - Yh) / (Y0[None] + Yh))        # (B, cf, n_ul)
-    return torch.cat(parts, dim=1)                      # (B, n_freq, n_ul)
+        return (Y0[None] - Yh) / (Y0[None] + Yh)            # (B, cf, n_ul)
+
+    parts = []
+    for s in range(0, n_freq, chunk):
+        if grad_checkpoint:
+            # Recompute statt Speichern: spart den Grossteil des VRAM
+            # (kostet ~1.3x Zeit im Backward)
+            parts.append(torch.utils.checkpoint.checkpoint(
+                _chunk, s, use_reentrant=False))
+        else:
+            parts.append(_chunk(s))
+    return torch.cat(parts, dim=1)
 
 
-def ff_forward_torch(m_ln, C):
+def ff_forward_torch(m_ln, C, grad_checkpoint=False):
     """ Kompletter SimPEG-1D-TDEM-Forward in torch (identische Filter/Konstanten).
 
     m_ln: (B, n_layer) ln(sigma). Rueckgabe: dB/dt (B, n_times) real, autograd-
     faehig bzgl. m_ln. Entspricht sim.fields()/dpred() fuer Zentralschleife.
     """
-    rTE = rTE_forward_torch(m_ln, C)                       # (B, n_freq, n_ul)
+    rTE = rTE_forward_torch(m_ln, C, grad_checkpoint=grad_checkpoint)   # (B, n_freq, n_ul)
     rTEf = rTE[:, :, None, C["inv_lambs"]]                 # (B, n_freq, 1, n_b)
     v = (C["C0s"] * rTEf) @ C["j0"] + (C["C1s"] * rTEf) @ C["j1"]
     v = v @ C["W"].T                                       # (B, n_freq, 1)
@@ -447,7 +461,8 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
                      optimizer="nadam", beta0=50.0, beta_cooling=0.97,
                      beta_min=1.0, reg_type="l1",
                      warm_frac=0.5, warm_jitter=0.3,
-                     focus_top_m=0.0, focus_bottom_m=1e9, focus_w_out=1.0):
+                     focus_top_m=0.0, focus_bottom_m=1e9, focus_w_out=1.0,
+                     grad_checkpoint=False, save_on_cpu=False):
     """ FFNN-Inversion fuer M Sondierungen GLEICHER Geometrie in EINEM GPU-Batch.
 
     datas: (M, n_times) dB/dt. Alle M*n_starts Starts laufen parallel als eine
@@ -536,7 +551,15 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
         # beta_t), dann abkuehlen -> harte Spruenge kommen in der Spaetphase raus
         beta_t = max(beta_min, beta0 * beta_cooling ** it)
         opt.zero_grad()
-        dpred = ff_forward_torch(mv * LN10, C)       # (M*S, n_times) - ein FF-Batch
+        if save_on_cpu:
+            # Activations in den CPU-RAM auslagern, im Backward per PCIe
+            # zurueckholen -> spart VRAM, kostet ~2x Zeit
+            with torch.autograd.graph.save_on_cpu():
+                dpred = ff_forward_torch(mv * LN10, C,
+                                         grad_checkpoint=grad_checkpoint)
+        else:
+            dpred = ff_forward_torch(mv * LN10, C,
+                                     grad_checkpoint=grad_checkpoint)
         res = torch.log10(dpred.abs() + 1e-30) - dobs_rep
         loss_d_all = (w_rep * res ** 2).sum(dim=1) / wsum_rep   # (M*S,)
         loss_d = loss_d_all.mean()
@@ -568,7 +591,7 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
                   f"ueber {M*S} Starts)={hist[-1]:.4f}, beta={beta_t:.2f}")
     runtime = time.time() - t0
     with torch.no_grad():
-        dpred = ff_forward_torch(mv * LN10, C)
+        dpred = ff_forward_torch(mv * LN10, C, grad_checkpoint=grad_checkpoint)
         res = torch.log10(dpred.abs() + 1e-30) - dobs_rep
         loss_starts_all = ((w_rep * res ** 2).sum(dim=1)
                            / wsum_rep).cpu().numpy().reshape(M, S)
@@ -793,7 +816,9 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
                   warm_jitter=cfg.get("warm_jitter", 0.3),
                   focus_top_m=ftop, focus_bottom_m=fbot,
                   focus_w_out=cfg.get("focus_w_out", 1.0),
-                  chan_weight=cfg.get("ffnn_chan_weight", "snr2"))
+                  chan_weight=cfg.get("ffnn_chan_weight", "snr2"),
+                  grad_checkpoint=cfg.get("grad_checkpoint", False),
+                  save_on_cpu=cfg.get("save_on_cpu", False))
     do_cold = bool(cfg.get("ffnn_do_cold", True))
     if do_cold:
         print(f"  FFNN kalt: Batch {len(names)} Modelle x {cfg['n_starts']} Starts ...")

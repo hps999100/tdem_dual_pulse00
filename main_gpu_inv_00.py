@@ -81,6 +81,8 @@ CFG = {
     "chunk_stations": 256,              # Stationen pro FFNN-Batch (VRAM-Schranke)
     "seed": 42,
     "deterministic": True,           # bit-genaue Reproduzierbarkeit (gleiche GPU/torch)
+    "grad_checkpoint": False,        # rTE per Recompute im Backward: ~3-4x weniger VRAM, ~1.3x Zeit
+    "save_on_cpu": False,            # FF-Activations in CPU-RAM: spart VRAM, ~2x Zeit (PCIe)
     # Fokus-Fenster fuer Reg-Gewichtung + Auswertung (grau in Plots)
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
 }
@@ -177,12 +179,18 @@ def main():
     ap.add_argument("--reg-type", default=None, choices=["l1", "l2"])
     ap.add_argument("--reg-alpha-x", type=float, default=None)
     ap.add_argument("--ff-dtype", default=None, choices=["complex64", "complex128"])
+    ap.add_argument("--grad-checkpoint", action="store_true", default=None,
+                    help="rTE-Chunks per Recompute im Backward (weniger VRAM, ~1.3x Zeit)")
+    ap.add_argument("--save-on-cpu", action="store_true", default=None,
+                    help="FF-Activations in CPU-RAM auslagern (weniger VRAM, ~2x Zeit)")
     args = ap.parse_args()
 
     cfg = dict(CFG)
     for k, v in (("n_stacks", args.n_stacks), ("n_iter", args.n_iter),
                  ("n_starts", args.n_starts), ("reg_type", args.reg_type),
-                 ("reg_alpha_x", args.reg_alpha_x), ("ff_dtype", args.ff_dtype)):
+                 ("reg_alpha_x", args.reg_alpha_x), ("ff_dtype", args.ff_dtype),
+                 ("grad_checkpoint", args.grad_checkpoint),
+                 ("save_on_cpu", args.save_on_cpu)):
         if v is not None:
             cfg[k] = v
 
@@ -274,7 +282,9 @@ def main():
                 reg_type=cfg["reg_type"], warm_frac=0.0,   # alle Starts random
                 focus_top_m=cfg["focus_top_m"],
                 focus_bottom_m=cfg["focus_bottom_m"],
-                focus_w_out=cfg["focus_w_out"])
+                focus_w_out=cfg["focus_w_out"],
+                grad_checkpoint=cfg["grad_checkpoint"],
+                save_on_cpu=cfg["save_on_cpu"])
             for j, rj in zip(idc, res):
                 with torch.no_grad():
                     dpred = ff.ff_forward_torch(
