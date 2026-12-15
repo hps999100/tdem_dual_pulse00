@@ -84,6 +84,20 @@
 #   eng (Totzeit), spaete Gates breit (SNR), tausende Pulse stacken,
 #   spaetes t^-5/2-Signal verschwindet im Systemrauschen -> max. Erkundungstiefe
 #   = Rauschdecke des jeweiligen Systems (bei uns: k*noise_dt + t_excl)
+# - SPEICHER/SPIELRAUM BEI GPU-INVERSION (Checkpointing, batching):
+#   * Griewank & Walther 2000 (SIAM J. Sci. Comput. 22:1257, Algorithm 799
+#     'Revolve'): optimales Checkpointing im Adjoint-Mode - nur jeden N-ten
+#     Zustand speichern, Rest im Backward recomputen (Trade Speicher<->Rechenzeit)
+#   * Chen et al. 2016, arXiv:1604.06174: gradient checkpointing fuer NN,
+#     O(n)->O(sqrt(n)) Aktivierungs-Speicher bei ~30% mehr Zeit
+#   * Kukreja et al. 2022, GMD 15:3815 (Devito/FWI): lossy checkpoint
+#     compression (ZFP), Kompressionsfaktor bis 100 mit geringem Einfluss
+#     auf Konvergenz/Loesung; AD-FWI braucht Graph-Speicher -> disk-checkpointing
+#   * Yang et al. 2014, GJI 196:1492: 3D-AEM-Inversion parallelisiert ueber
+#     Sondierungen + lokales Mesh + adaptive soundings (weniger Parameter)
+#   * Wu, Huang, Zhao 2024 (PGNN, s.o.): 2.7e6 AEM-Sondierungen in Minuten auf
+#     normalem PC (gebatchte NN-Inversion); Chung et al. 2026 (arXiv):
+#     neural-operator surrogate: 2.1e6 Sondierungen in 24.9 s auf einer GPU
 # =============================================================================
 """
 Created on Wed Sep 23 17:31:46 2026
