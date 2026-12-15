@@ -21,7 +21,8 @@ Eingabe --stations:
 Feldkurven werden log-log auf die Modell-Zeiten interpoliert.
 
 Ausgabe --out: <out>.json (Config + Ergebnis je Station) + <out>.npz
-(models, p16, p84, datas, dpred, radii, currents) + Plots (Profile, Datenfit).
+(models, p16, p84, datas, dpred, radii, currents) + Plots (Profile je Station,
+Datenfit, Untergrund-Sektion 2D log10(sigma) ueber Station x Tiefe).
 
 Aufruf:  python main_gpu_inv_00.py --stations daten/stationen.csv --out tdem_results/gpu_inv
          python main_gpu_inv_00.py --ffnn-json tdem_results/.../ffnn_results.json \
@@ -625,7 +626,49 @@ def main():
     fig.tight_layout()
     fig.savefig(args.out + "_fit.png", dpi=200)
     fig.savefig(args.out + "_fit.pdf")
-    print(f"Plots: {args.out}_profile.png/.pdf, {args.out}_fit.png/.pdf")
+
+    # --- Untergrund-Sektion: 2D-Schnitt log10(sigma) ueber Station x Tiefe ---
+    # (max. 200 Spalten; bei true_model zusaetzlich Panel 'wahres Modell' + Fehler)
+    n_sec = min(len(results), 200)
+    idx_sec = (np.linspace(0, len(results) - 1, n_sec).astype(int)
+               if len(results) > n_sec else np.arange(len(results)))
+    zedges = -np.concatenate((zb, [zb[-1] + 50.0]))     # n_layer+1 Kanten, 0 oben, negativ unten
+    sig_inv = np.log10(np.clip(np.array([r["sigma_best"] for r in results])[idx_sec],
+                               *cfg["sigma_range"]))
+    has_true = true_models is not None and any(tm is not None for tm in true_models)
+    panels = [("GPU-Inversion (best)", sig_inv, "viridis",
+               float(np.log10(cfg["sigma_range"][0])), float(np.log10(cfg["sigma_range"][1])),
+               "log10 sigma (S/m)")]
+    if has_true:
+        tm_arr = np.array([np.asarray(tm, dtype=np.float64) if tm is not None
+                           else np.full(n_layer, np.nan) for tm in true_models])[idx_sec]
+        sig_true = np.log10(np.clip(tm_arr, *cfg["sigma_range"]))
+        panels.append(("wahres Modell", sig_true, "viridis",
+                       panels[0][3], panels[0][4], "log10 sigma (S/m)"))
+        panels.append(("|Fehler|", np.abs(sig_inv - sig_true), "magma", 0.0, 2.0,
+                       "|Delta log10 sigma| (dex)"))
+    fig, axes = plt.subplots(1, len(panels), figsize=(5.5 * len(panels), 5.0),
+                             squeeze=False)
+    for ax, (title, S, cmap, lo, hi, clab) in zip(axes[0], panels):
+        pc = ax.pcolormesh(np.arange(n_sec + 1) - 0.5, zedges, S.T, cmap=cmap,
+                           vmin=lo, vmax=hi, shading="flat")
+        ax.set_ylim(zedges[-1] * 1.03, 5.0)          # 0 m oben, Tiefe nach unten
+        ax.set_ylabel("Tiefe (m)")
+        ax.set_xlabel("Station")
+        ax.set_xticks(np.arange(n_sec))
+        ax.set_xticklabels([results[i]["name"] for i in idx_sec],
+                           rotation=90, fontsize=5)
+        if fbot < 1e8:
+            ax.axhline(-ftop, color="w", lw=0.8, ls="--")
+            ax.axhline(-fbot, color="w", lw=0.8, ls="--")
+        ax.set_title(title, fontsize=9)
+        fig.colorbar(pc, ax=ax, label=clab)
+    fig.suptitle(f"Untergrund-Sektion: {len(results)} Stationen ({n_sec} gezeigt), "
+                 f"weisse Linien = Fokus {ftop:.0f}-{fbot:.0f} m")
+    fig.tight_layout()
+    fig.savefig(args.out + "_section.png", dpi=200)
+    fig.savefig(args.out + "_section.pdf")
+    print(f"Plots: {args.out}_profile/_fit/_section .png/.pdf")
 
     if "inline" in matplotlib.get_backend().lower() or "ipykernel" in matplotlib.get_backend().lower() \
             or sys.flags.interactive:
