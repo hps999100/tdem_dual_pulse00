@@ -1220,7 +1220,7 @@ def invert_direct(inv_model, inv_norm, data, times, radius=None, current=None,
 def invert_direct_mc_dropout(inv_model, inv_norm, data, times, radius=None,
                              current=None, device="cuda", dead_time=0.0,
                              sigma_bounds=(1e-4, 10.0), n_stacks=1024,
-                             noise_floor_k=3.0, n_mc=32):
+                             noise_floor_k=3.0, n_mc=32, seed=None):
     """MC-Dropout-Inversion EINES Netzes: n_mc stochastische Durchlaeufe
     (nur Dropout an, BatchNorm bleibt eval -> laufende Statistik; Eingabe
     wird n_mc-fach getilt -> EIN gebatchter GPU-Durchlauf).
@@ -1234,6 +1234,8 @@ def invert_direct_mc_dropout(inv_model, inv_norm, data, times, radius=None,
     for _mod in inv_model.modules():
         if isinstance(_mod, nn.Dropout):
             _mod.train()          # nur Dropout stochastisch schalten
+    if seed is not None:
+        torch.manual_seed(int(seed))   # MC-Dropout reproduzierbar
     with torch.no_grad():
         with autocast("cuda"):
             xb = torch.FloatTensor(x).to(device).repeat(int(n_mc), 1)
@@ -1249,7 +1251,7 @@ def invert_direct_mc_dropout(inv_model, inv_norm, data, times, radius=None,
 def invert_direct_ensemble(inv_models, inv_norm, data, times, radius=None,
                            current=None, device="cuda", dead_time=0.0,
                            sigma_bounds=(1e-4, 10.0), n_stacks=1024,
-                           noise_floor_k=3.0, n_mc=1):
+                           noise_floor_k=3.0, n_mc=1, seed=None):
     """Unsicherheits-Inversion: (median, p16, p84) in S/m - Quantile in
     log10-sigma (Median = Schaetzung, p16/p84 = Konfidenzband, TODO 4).
 
@@ -1262,7 +1264,7 @@ def invert_direct_ensemble(inv_models, inv_norm, data, times, radius=None,
             inv_models[0], inv_norm, data, times, radius=radius,
             current=current, device=device, dead_time=dead_time,
             sigma_bounds=sigma_bounds, n_stacks=n_stacks,
-            noise_floor_k=noise_floor_k, n_mc=n_mc)
+            noise_floor_k=noise_floor_k, n_mc=n_mc, seed=seed)
     S = np.stack([invert_direct(mm, inv_norm, data, times, radius=radius,
                                 current=current, device=device,
                                 dead_time=dead_time, sigma_bounds=sigma_bounds,
@@ -1880,7 +1882,7 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
             inv_list, inv_norm_stats, observed_data, times,
             radius=r_k, current=c_k, device=device,
             dead_time=te_k, n_stacks=n_stacks, noise_floor_k=noise_floor_k,
-            n_mc=n_mc)
+            n_mc=n_mc, seed=seed)
         t_el = time.time() - t0
 
         def _med_factor(sol):
@@ -2344,6 +2346,7 @@ def run_pipeline(device="cuda"):
             device=device, dead_time=t_off["t_excl"],
             sigma_bounds=tuple(cfg["sigma_range"]),
             n_stacks=n_stacks_b, noise_floor_k=nfk, n_mc=n_mc,
+            seed=cfg.get("seed", 42) + mi,
         )
         # zusaetzlich verrauschte Variante (Feldrealitaet, geseeded)
         nn_model_noisy = None
@@ -2358,6 +2361,7 @@ def run_pipeline(device="cuda"):
                 device=device, dead_time=t_off["t_excl"],
                 sigma_bounds=tuple(cfg["sigma_range"]),
                 n_stacks=n_stacks_b, noise_floor_k=nfk, n_mc=n_mc,
+                seed=cfg.get("seed", 42) + 5000 + mi,
             )
         # SimPEG-Referenz auf der Feld-Kurve (ggf. verrauscht)
         simpeg_model = None
@@ -2524,6 +2528,7 @@ def run_pipeline(device="cuda"):
             noise_floor_k=cfg.get("noise_floor_k", 3.0),
             dead_time=t_off["t_excl"],
             n_mc=n_mc,
+            seed=cfg.get("seed", 42),
             plot=True,
         )
         print(f"\nGesamtlaufzeit Referenz-Inversion: "
