@@ -609,8 +609,14 @@ def main():
                 focus_w_out=cfg["focus_w_out"],
                 grad_checkpoint=cfg["grad_checkpoint"],
                 save_on_cpu=cfg["save_on_cpu"])
-            for j, rj in zip(idc, res):
+            for kc, (j, rj) in enumerate(zip(idc, res)):
                 fac = fac_f = None
+                fac_nn = None
+                if m0_warm is not None and true_models is not None \
+                        and true_models[j] is not None:
+                    # Faktor des NN-Warmstarts (best-of-N) vs wahres Modell
+                    fac_nn = float(10 ** np.median(np.abs(
+                        np.log10(m0_warm[kc]) - np.log10(true_models[j]))))
                 if true_models is not None and true_models[j] is not None:
                     tm = true_models[j]
                     fac = float(10 ** np.median(np.abs(
@@ -643,7 +649,9 @@ def main():
                     "true_model": (true_models[j].tolist()
                                    if true_models is not None
                                    and true_models[j] is not None else None),
+                    "nn_model": (m0_warm[kc].tolist() if m0_warm is not None else None),
                     "factor": fac, "factor_focus": fac_f,
+                    "nn_factor": fac_nn,
                 })
         print(f"  Geometrie fertig ({time.time() - t0:.1f} s kum.)")
 
@@ -658,6 +666,10 @@ def main():
     if true_models is not None:
         kw["true_models"] = np.array([r["true_model"] for r in results],
                                     dtype=object)
+    if any(r.get("nn_model") is not None for r in results):
+        kw["nn_models"] = np.array(
+            [r["nn_model"] if r.get("nn_model") is not None
+             else [float("nan")] * n_layer for r in results])
     np.savez_compressed(
         out_npz,
         models=np.array([r["sigma_best"] for r in results]),
@@ -680,6 +692,10 @@ def main():
               f"{np.median(facs):.2f} | Fokus "
               f"{cfg['focus_top_m']:.0f}-{cfg['focus_bottom_m']:.0f} m = "
               f"{np.median(facs_f):.2f}  ({len(facs)} Stationen)")
+        nnf = [r["nn_factor"] for r in results if r.get("nn_factor") is not None]
+        if nnf:
+            print(f"NN one-pass (best-of-{cfg.get('nn_bestof_n', 10)}) vs true_model: "
+                  f"Median Faktor gesamt = {np.median(nnf):.2f}  ({len(nnf)} Stationen)")
 
     # --- Plots: Profile (p16/p84-Band + best) + Datenfit (erste Stationen) ---
     import matplotlib               # explizit, sonst NameError bei get_backend() unten
@@ -696,6 +712,10 @@ def main():
         ax.fill_betweenx(z, p16p, p84p, color="tab:red", alpha=0.25,
                         label="p16-p84")
         ax.plot(s, z, "r-", lw=1.8, label="GPU-Inv (best of starts)")
+        if r.get("nn_model") is not None:
+            zn, sn = m._model_to_depth_profile(np.array(r["nn_model"]),
+                                               thicknesses)
+            ax.plot(sn, zn, "g--", lw=1.4, label="NN one-pass (best-of-N)")
         if r.get("true_model") is not None:
             zt, st = m._model_to_depth_profile(np.array(r["true_model"]),
                                                thicknesses)
@@ -777,6 +797,13 @@ def main():
     panels = [("GPU-Inversion (best)", sig_inv, "viridis",
                float(np.log10(cfg["sigma_range"][0])), float(np.log10(cfg["sigma_range"][1])),
                "log10 sigma (S/m)")]
+    if any(r.get("nn_model") is not None for r in results):
+        nn_arr = np.array([np.asarray(r["nn_model"], dtype=np.float64)
+                           if r.get("nn_model") is not None
+                           else np.full(n_layer, np.nan) for r in results])[idx_sec]
+        sig_nn = np.log10(np.clip(nn_arr, *cfg["sigma_range"]))
+        panels.insert(1, ("NN one-pass (best-of-N)", sig_nn, "viridis",
+                          panels[0][3], panels[0][4], "log10 sigma (S/m)"))
     if has_true:
         tm_arr = np.array([np.asarray(tm, dtype=np.float64) if tm is not None
                            else np.full(n_layer, np.nan) for tm in true_models])[idx_sec]
