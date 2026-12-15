@@ -640,8 +640,7 @@ def invert_direct_bestof_multi(C, inv_model, inv_norm, datas, times,
     with torch.no_grad():
         xb = torch.as_tensor(x, dtype=rdt, device=device).repeat_interleave(
             int(n_bestof), dim=0)
-        with autocast("cuda"):
-            y = inv_model(xb)             # (M*n_bestof, n_layer) normiert
+        y = inv_model(xb)             # (M*n_bestof, n_layer) normiert (fp32, kein autocast noetig)
     inv_model.eval()
     log_cand = y.cpu().numpy() * inv_norm["std_y"] + inv_norm["mu_y"]
     lo, hi = np.log10(sigma_bounds[0]), np.log10(sigma_bounds[1])
