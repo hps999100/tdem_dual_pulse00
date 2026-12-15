@@ -768,6 +768,8 @@ def main():
             ax.axhspan(-ftop, 0.0, color="grey", alpha=0.15)
             ax.axhspan(-fbot, zbot, color="grey", alpha=0.15)
         ax.set_xscale("log")
+        # gleiche sigma-Achse in ALLEN Panels (Vergleichbarkeit): volle Range
+        ax.set_xlim(float(cfg["sigma_range"][0]), float(cfg["sigma_range"][1]))
         ax.set_ylim(zbot * 1.03, 5.0)
         ax.set_xlabel("sigma (S/m)")
         ax.set_ylabel("Tiefe (m)")
