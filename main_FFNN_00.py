@@ -90,7 +90,7 @@ _NEED = {
     "training_cache_name": (),
     "make_fixed_layer_mesh": (),
     "_build_inv_features": ("return_mask", "noise_floor_k"),
-    "simpeg_inv_cached": ("noise_floor_k",),
+    "simpeg_inv_cached": ("noise_floor_k", "alpha_x"),
     "add_receiver_noise": (),
     "make_deep_floez_model": (),
     "make_background_model": (),
@@ -145,6 +145,10 @@ DEV_CONFIG = {
     "n_iter": 150,           # Adam-Schritte durch das torch-FF (Misfit plateauiert frueher)
     "ffnn_do_cold": True,    # kalter FFNN-Batch zusaetzlich (DEV: ja, zum Vergleich warm/kalt)
     "ff_dtype": "complex64",  # torch-FF in fp32 (rel. Fehler ~1e-6; RTX-Laptop fp64=1/64 fp32 -> viel schneller)
+    "nn_bestof_n": 10,        # best-of-N MC-Dropout-Kandidaten (Feld-Screening, ~ms)
+    "ffnn_do_hybrid": True,  # FFNN kurz (ffnn_hybrid_iter) ab best-of-N warm start
+    "ffnn_hybrid_iter": 30,
+    "simpeg_alpha_x": 0.02,  # faire SimPEG-Referenz (0.02 wie FFNN; 1.0 = alt)
     "inv_lr": 0.05,          # Lernrate im log10-sigma-Raum
     "reg_alpha_x": 0.02,      # Glaettung (log10-sigma-Differenzen) - sehr klein: fast reiner
                                # Misfit, sonst plattiert das Modell (wenig Sensitivitaet in der Tiefe)
@@ -195,6 +199,10 @@ FULL_CONFIG = {
     "n_starts": 8, "n_iter": 150, "inv_lr": 0.05,
     "ffnn_do_cold": False,   # FULL: kalter FFNN-Batch sparen (nur warm benchmarken)
     "ff_dtype": "complex64", # torch-FF in fp32 (rel. Fehler ~1e-6); exakt fp64 via "complex128"
+    "nn_bestof_n": 10,        # best-of-N MC-Dropout-Kandidaten (Feld-Screening, ~ms)
+    "ffnn_do_hybrid": True,  # FFNN kurz (ffnn_hybrid_iter) ab best-of-N warm start
+    "ffnn_hybrid_iter": 30,
+    "simpeg_alpha_x": 0.02,  # faire SimPEG-Referenz (0.02 wie FFNN; 1.0 = alt)
     "reg_alpha_x": 0.02, "reg_alpha_s": 0.0, "w_clip": 1e4,
     "ffnn_chan_weight": "equal",  # Kanalgewichtung im FFNN-Misfit: "equal" oder "snr2"
     "n_benchmark_random": 3, "early_stop_patience": 25, "early_stop_tol": 5e-4,
@@ -585,6 +593,88 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
     return out
 
 
+def invert_direct_bestof_multi(C, inv_model, inv_norm, datas, times,
+                               radius, current, device,
+                               dead_time=0.0, n_stacks=1024, noise_floor_k=3.0,
+                               sigma_bounds=(1e-4, 10.0), n_bestof=10,
+                               chan_weight="equal", w_clip=1e4, seed=42):
+    """Best-of-N one-pass: n_bestof MC-Dropout-Kandidaten des NN (EIN gebatchter
+    Forward, nur Dropout an / BatchNorm eval), Physik-Score ALLER Kandidaten durch
+    den torch-FF (wieder eine Batch, gleiche Maske/Gewichtung wie FFNN), dann
+    argmin je Modell. ~ms pro Station -> schneller Feld-Default (Screening).
+
+    Rueckgabe: Liste von M dicts: sigma_best (argmin Misfit), p16/p84 ueber alle
+    Kandidaten, misfit_per_cand, best_idx, n_usable_channels, runtime_s.
+    """
+    times = np.asarray(times, dtype=np.float64)
+    datas = np.atleast_2d(np.asarray(datas, dtype=np.float64))
+    M = datas.shape[0]
+    n_times = len(times)
+    nd = m.compute_noise_dt(times, n_stacks=n_stacks)
+    nd_M = np.broadcast_to(nd[None, :], datas.shape)
+    x_raw, mask = m._build_inv_features(
+        datas, times, radii=np.full(M, float(radius)),
+        currents=np.full(M, float(current)), noise_dt=nd_M,
+        noise_floor_k=noise_floor_k, dead_time=dead_time, return_mask=True)
+    if str(chan_weight).lower() == "equal":
+        w = np.where(mask, 1.0, 0.0)
+    else:
+        snr2 = (np.abs(datas) / np.maximum(nd_M, 1e-300)) ** 2
+        w = np.where(mask, np.minimum(snr2, w_clip), 0.0)
+        for i in range(M):
+            mi_ = mask[i]
+            if w[i][mi_].size and w[i][mi_].mean() > 0:
+                w[i] = w[i] / w[i][mi_].mean()
+    x = (x_raw - inv_norm["mu_x"]) / inv_norm["std_x"]
+    x[:, :n_times][~mask] = 0.0
+    rdt = torch.float64 if C["C0s"].dtype == torch.complex128 else torch.float32
+    w_t = torch.as_tensor(w, dtype=rdt, device=device)
+    dobs_t = torch.as_tensor(np.log10(np.abs(datas) + 1e-300),
+                             dtype=rdt, device=device)
+    torch.manual_seed(int(seed))          # reproduzierbar
+    inv_model.eval()
+    for _mod in inv_model.modules():
+        if isinstance(_mod, nn.Dropout):
+            _mod.train()                 # nur Dropout stochastisch, BN bleibt eval
+    t0 = time.time()
+    with torch.no_grad():
+        xb = torch.as_tensor(x, dtype=rdt, device=device).repeat_interleave(
+            int(n_bestof), dim=0)
+        with autocast("cuda"):
+            y = inv_model(xb)             # (M*n_bestof, n_layer) normiert
+    inv_model.eval()
+    log_cand = y.cpu().numpy() * inv_norm["std_y"] + inv_norm["mu_y"]
+    lo, hi = np.log10(sigma_bounds[0]), np.log10(sigma_bounds[1])
+    log_cand = np.clip(log_cand, lo, hi).reshape(M, int(n_bestof), -1)
+    # Physik-Score: ein FF-Batch ueber alle Kandidaten
+    with torch.no_grad():
+        dpred = ff_forward_torch(
+            torch.as_tensor(log_cand.reshape(-1, log_cand.shape[-1]),
+                            dtype=rdt, device=device) * LN10, C)
+        res = torch.log10(dpred.abs() + 1e-30) - dobs_t.repeat_interleave(
+            int(n_bestof), dim=0)
+        w_rep = w_t.repeat_interleave(int(n_bestof), dim=0)
+        misfit = ((w_rep * res ** 2).sum(dim=1)
+                  / w_rep.sum(dim=1).clamp_min(1e-30)).cpu().numpy().reshape(
+                      M, int(n_bestof))
+    runtime = time.time() - t0
+    out = []
+    for i in range(M):
+        best = int(np.argmin(misfit[i]))
+        out.append({
+            "sigma_best": 10.0 ** log_cand[i][best],
+            "p16": 10.0 ** np.percentile(log_cand[i], 16, axis=0),
+            "p84": 10.0 ** np.percentile(log_cand[i], 84, axis=0),
+            "misfit_per_cand": misfit[i].tolist(),
+            "best_idx": best,
+            "n_usable_channels": int(mask[i].sum()),
+            "runtime_s": runtime / max(M, 1),
+        })
+    print(f"  Best-of-{int(n_bestof)} one-pass: Batch {M} Modelle in "
+          f"{runtime:.2f} s ({runtime / max(M, 1) * 1e3:.1f} ms/Modell)")
+    return out
+
+
 def invert_ffnn(C, data, times, radius, current, device, **kw):
     """ Einzel-Sondierung (Wrapper um invert_ffnn_multi mit M=1). """
     return invert_ffnn_multi(C, np.asarray(data, dtype=np.float64)[None, :],
@@ -717,6 +807,25 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
     r_warm = invert_ffnn_multi(C, datas, times, radius_test, current_test,
                               device, m0_warm=nn_models, **common)
 
+    # Best-of-N one-pass (schneller Feld-Default) + FFNN-Hybrid (kurz ab best-of-N)
+    n_bestof = int(cfg.get("nn_bestof_n", 10))
+    r_best = invert_direct_bestof_multi(
+        C, inv_model, inv_norm, datas, times, radius_test, current_test,
+        device, dead_time=te, n_stacks=n_stacks, noise_floor_k=nfk,
+        sigma_bounds=tuple(cfg["sigma_range"]), n_bestof=n_bestof,
+        chan_weight=cfg.get("ffnn_chan_weight", "equal"),
+        w_clip=cfg["w_clip"], seed=cfg.get("seed", 42))
+    bestof_models = np.array([r["sigma_best"] for r in r_best])
+    r_hyb = None
+    if bool(cfg.get("ffnn_do_hybrid", True)):
+        hyb_common = dict(common)
+        hyb_common["n_iter"] = int(cfg.get("ffnn_hybrid_iter", 30))
+        hyb_common["warm_frac"] = 1.0   # alle Starts = best-of-N + Jitter
+        print(f"  FFNN hybrid: Batch {len(names)} Modelle x {cfg['n_starts']} Starts "
+              f"(warm=best-of-N, n_iter={hyb_common['n_iter']}) ...")
+        r_hyb = invert_ffnn_multi(C, datas, times, radius_test, current_test,
+                                 device, m0_warm=bestof_models, **hyb_common)
+
     # SimPEG-Referenz pro Modell (gecached) + Ergebnisse assemblieren
     out = []
     for mi, name in enumerate(names):
@@ -730,7 +839,8 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
             sp_model, _ = m.simpeg_inv_cached(
                 thicknesses, times, datas[mi], radius_test, current_test, skey,
                 noise_dt=nd, noise=True, max_iter=cfg["max_iter_simpeg"],
-                dead_time=te, noise_floor_k=nfk)
+                dead_time=te, noise_floor_k=nfk,
+                alpha_x=cfg.get("simpeg_alpha_x", 1.0))
             t_sp = time.time() - t0
         e = {
             "name": name, "radius_m": float(radius_test),
@@ -743,6 +853,11 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
             "nn_factor_focus": _med_factor_window(nn_models[mi], true_model,
                                                   thicknesses, ftop, fbot),
             "nn_time_s": t_nns[mi],
+            "nn_bestof_model": r_best[mi]["sigma_best"].tolist(),
+            "nn_bestof_factor": _med_factor(r_best[mi]["sigma_best"], true_model),
+            "nn_bestof_factor_focus": _med_factor_window(
+                r_best[mi]["sigma_best"], true_model, thicknesses, ftop, fbot),
+            "nn_bestof_time_s": r_best[mi]["runtime_s"],
             "ffnn_cold_factor": (_med_factor(r_cold[mi]["sigma_best"], true_model)
                                 if r_cold is not None else None),
             "ffnn_warm_model": r_warm[mi]["sigma_best"].tolist(),
@@ -751,6 +866,15 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
             "ffnn_warm_factor": _med_factor(r_warm[mi]["sigma_best"], true_model),
             "ffnn_warm_factor_focus": _med_factor_window(
                 r_warm[mi]["sigma_best"], true_model, thicknesses, ftop, fbot),
+            "ffnn_hybrid_model": (r_hyb[mi]["sigma_best"].tolist()
+                                   if r_hyb is not None else None),
+            "ffnn_hybrid_factor": (_med_factor(r_hyb[mi]["sigma_best"], true_model)
+                                    if r_hyb is not None else None),
+            "ffnn_hybrid_factor_focus": (_med_factor_window(
+                r_hyb[mi]["sigma_best"], true_model, thicknesses, ftop, fbot)
+                if r_hyb is not None else None),
+            "ffnn_hybrid_time_s": (r_hyb[mi]["runtime_s"]
+                                    if r_hyb is not None else None),
             "ffnn_cold_time_s": (r_cold[mi]["runtime_s"]
                                  if r_cold is not None else None),
             "ffnn_warm_time_s": r_warm[mi]["runtime_s"],
@@ -765,8 +889,11 @@ def run_benchmark(cfg, C, inv_model, inv_norm, thicknesses, times,
         out.append(e)
         line = (f"  [{name}] NN one-pass: Faktor {e['nn_factor']:.2f} "
                 f"({t_nns[mi]*1e3:.1f} ms)")
+        line += f" | best-of-{n_bestof}: {e['nn_bestof_factor']:.2f}"
         if r_cold is not None:
             line += f" | FFNN kalt: {e['ffnn_cold_factor']:.2f}"
+        if r_hyb is not None:
+            line += f" | hybrid: {e['ffnn_hybrid_factor']:.2f}"
         line += (f" | FFNN warm: {e['ffnn_warm_factor']:.2f} "
                  f"(Fokus {ftop:.0f}-{fbot:.0f} m: {e['ffnn_warm_factor_focus']:.2f}) "
                  f"(Batch-Anteil {r_warm[mi]['runtime_s']*1e3:.0f} ms)"
@@ -801,6 +928,10 @@ def _draw_model_panel(ax, e, thicknesses, focus=None, log_depth=False):
     ax.plot(s, z, "k-", lw=2.5, label="wahr")
     z, s = prof(e["nn_model"])
     ax.plot(s, z, "g--", lw=1.5, label="NN one-pass")
+    if e.get("nn_bestof_model") is not None:
+        z, s = prof(e["nn_bestof_model"])
+        ax.plot(s, z, color="darkorange", ls=":", lw=1.5,
+                label="NN best-of-N")
     z, s = prof(e["ffnn_warm_model"])
     ax.plot(s, z, "r--", lw=1.5, label="FFNN warm")
     z, slo = prof(e["ffnn_warm_p16"])

@@ -250,6 +250,8 @@ DEV_CONFIG = {
     "n_reference_models": 3,                 # SimPEG nur fuer wenige
                                              # Testfaelle am Ende (Phase 3E)
     "max_iter_simpeg": 150,                  # Iterationen der klassischen
+    "simpeg_alpha_x": 0.02,               # fairere SimPEG-Referenz: Glaettung
+                                             # alpha_x=0.02 wie FFNN (1.0 = alt, ueber-glaettet)
                                              # Referenz-Inversion; sollte
                                              # bis zum TargetMisfit oder
                                              # Konvergenz laufen, nicht
@@ -318,6 +320,7 @@ FULL_CONFIG = {
     "n_reference_models": 10,                 # SimPEG nur fuer wenige
                                              # Testfaelle am Ende (Phase 3E)
     "max_iter_simpeg": 150,                  # s. DEV_CONFIG-Kommentar
+    "simpeg_alpha_x": 0.02,               # wie DEV: alpha_x=0.02 (statt 1.0)
 }
 
 
@@ -1658,7 +1661,7 @@ def compute_noise_dt(times, n_stacks=32, noise_density_pt=20.0,
 def invert_simpeg_1d(thicknesses, times, observed_data,
                      radius=20.0, current=5.0, noise_dt=None,
                      noise=True, max_iter=50, dead_time=0.0,
-                     noise_floor_k=3.0):
+                     noise_floor_k=3.0, alpha_x=1.0):
     """Klassische SimPEG-Inversion einer 1D-TDEM-Sondung.
 
     dead_time: Kanaele mit t < dead_time bekommen Gewicht 0 im Misfit
@@ -1718,7 +1721,7 @@ def invert_simpeg_1d(thicknesses, times, observed_data,
     m_start = np.log(np.array([1e-2] * n_layer))
     reg = regularization.WeightedLeastSquares(
         mesh, mapping=sp_maps.ExpMap(nP=n_layer),
-        alpha_s=1e-3, alpha_x=1.0, reference_model=np.exp(m_start),
+        alpha_s=1e-3, alpha_x=alpha_x, reference_model=np.exp(m_start),
     )
     dmis = data_misfit.L2DataMisfit(data=data_obj, simulation=sim)
     # Beschraenkter Optimierer mit Modellgrenzen im log-Raum:
@@ -1768,7 +1771,7 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
                        cache_file=os.path.join("tdem_results",
                                                 "simpeg_inv_cache.json"),
                        noise_dt=None, noise=True, max_iter=50, dead_time=0.0,
-                       noise_floor_k=3.0):
+                       noise_floor_k=3.0, alpha_x=1.0):
     """SimPEG-Inversion mit JSON-Cache. Vor dem Lauf wird geprueft, ob fuer
     `key` schon ein Ergebnis vorliegt (dann KEIN SimPEG-Lauf); sonst wird
     invertiert und das Ergebnis gespeichert."""
@@ -1778,6 +1781,7 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
               "noise_dt_present": noise_dt is not None,
               "dead_time": float(dead_time),
               "noise_floor_k": float(noise_floor_k),
+              "alpha_x": float(alpha_x),
               "n_times": int(len(times)),
               "t_max_s": float(np.asarray(times)[-1])}
     hit = cache.get(key)
@@ -1791,7 +1795,7 @@ def simpeg_inv_cached(thicknesses, times, observed_data, radius, current,
     model, dpred = invert_simpeg_1d(
         thicknesses, times, observed_data, radius=radius, current=current,
         noise_dt=noise_dt, noise=noise, max_iter=max_iter, dead_time=dead_time,
-        noise_floor_k=noise_floor_k)
+        noise_floor_k=noise_floor_k, alpha_x=alpha_x)
     cache[key] = {
         "params": params,
         "simpeg_model": None if model is None else model.tolist(),
@@ -1813,7 +1817,7 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
                             n_stacks=1024, noise=True, dead_time=0.0,
                             max_iter_simpeg=50, output_file=None, plot=True,
                             special_geoms=((80.0, 10.0), (10.0, 2.0)),
-                            noise_floor_k=3.0, n_mc=1):
+                            noise_floor_k=3.0, n_mc=1, alpha_x=1.0):
     """Referenz-Vergleich: klassische SimPEG-Inversion vs. Inversions-NN.
 
     Fuer n_reference_models Testmodelle (erste Haelfte Floez, zweite Haelfte
@@ -1876,7 +1880,7 @@ def run_reference_inversion(inv_model, inv_norm_stats, thicknesses, times,
         simpeg_model, _ = simpeg_inv_cached(
             thicknesses, times, observed_data, r_k, c_k, skey,
             noise_dt=noise_dt, noise=noise, max_iter=max_iter_simpeg,
-            dead_time=te_k, noise_floor_k=noise_floor_k)
+            dead_time=te_k, noise_floor_k=noise_floor_k, alpha_x=alpha_x)
         # 2) Inversions-NN (Ensemble: Median + p16/p84, K Durchlaeufe a ~ms)
         nn_model, nn_p16, nn_p84 = invert_direct_ensemble(
             inv_list, inv_norm_stats, observed_data, times,
@@ -2377,7 +2381,7 @@ def run_pipeline(device="cuda"):
                 radius_test, current_test, skey,
                 noise=False, max_iter=cfg.get("max_iter_simpeg", 150),
                 dead_time=t_off["t_excl"], noise_dt=nd_b,
-                noise_floor_k=nfk)
+                noise_floor_k=nfk, alpha_x=cfg.get("simpeg_alpha_x", 1.0))
         entry = {
             "name": name,
             "true_model": true_model.tolist(),
@@ -2528,6 +2532,7 @@ def run_pipeline(device="cuda"):
             noise_floor_k=cfg.get("noise_floor_k", 3.0),
             dead_time=t_off["t_excl"],
             n_mc=n_mc,
+            alpha_x=cfg.get("simpeg_alpha_x", 1.0),
             plot=True,
         )
         print(f"\nGesamtlaufzeit Referenz-Inversion: "
