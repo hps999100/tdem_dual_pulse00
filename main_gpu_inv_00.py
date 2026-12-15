@@ -5,7 +5,11 @@ Nutzt den exakten torch-FF (ff_forward_torch aus main_FFNN_00) + Autograd:
 L2/L1-Tikhonov auf log10(sigma) + Datenmisfit in log10|dB/dt|, Multi-Start als
 eine (M*n_starts, n_layer)-Batch -> TAUSENDE Stationen pro Iterationsschritt
 parallel auf der GPU (M Stationen x S Starts in EINEM FF-Durchlauf).
-Kein warm start (m0_warm=None): klassische Inversion, nur GPU-beschleunigt.
+Normalerweise KEIN warm start (m0_warm=None): klassische Inversion, nur GPU-
+beschleunigt. Optional (--nn-warmstart / CFG nn_warmstart=True): best-of-N
+one-pass-NN als Warmstart - NN wird aus vorhandenem Checkpoint geladen
+(--nn-ckpt <Laufordner>) oder kurz auf dem Synth-Cache trainiert; Datei bleibt
+sonst NN-frei.
 
 Stationen werden nach Geometrie (R, I) gruppiert (C haengt von R/I ab);
 innerhalb einer Gruppe in Chunks (CFG["chunk_stations"]) gegen VRAM-Limit.
@@ -114,6 +118,19 @@ CFG = {
     "training_json": None,           # oder: Trainings-Cache (training_data_n...json) - erste
                                      #     n_max Proben als Stationen (inkl. true_model)
     "n_max": 200,                    # wie viele Proben aus --training-json uebernommen werden
+    # Optionaler NN-Warmstart (best-of-N one-pass -> m0_warm); sonst bleibt die
+    # Inversion rein klassisch (kalt, m0_warm=None).
+    "nn_warmstart": False,           # True: GPU-Inv startet von best-of-N one-pass
+    "nn_ckpt": None,                 # Laufordner/.pth des one-pass-NN (inversion_mlp_final.pth
+                                     #   + inv_norm_stats.pth); None -> kurzes Training auf
+                                     #   Synth-Cache (nn_train_samples) + speichern
+    "nn_train_samples": 20000,     # nur fuer Training ohne vorhandenes ckpt
+    "train_radius": [10.0, 100.0], "train_current": [1.0, 20.0],  # Band wie FFNN Phase 1
+    "nn_epochs": 80, "nn_batch_size": 256, "nn_lr": 2e-3,
+    "nn_hidden_dims": [512, 512, 256],
+    "nn_bestof_n": 10,               # MC-Dropout-Kandidaten je Station (Physik-Score via FF)
+    "nn_hybrid_iter": 60,            # Iterationen der warmen GPU-Inv (statt n_iter)
+    "nn_warm_jitter": 0.3,            # Jitter (dex) der warmen Starts
     "frac_realistic_train": 0.60, "frac_anomaly_train": 0.05,
     "frac_jumpy_train": 0.10,        # Modell-Mix wie im FFNN-Training
 }
@@ -220,6 +237,85 @@ def read_stations(path, default_radius, default_current):
     return times, datas, radii, currents, names
 
 
+def _load_or_train_nn(cfg, times, thicknesses, n_layer, src_location, rx_location, device):
+    """One-pass-NN fuer den Warmstart: vorhandenes Checkpoint laden (nn_ckpt =
+    Laufordner mit inversion_mlp_final.pth/tdem_inversion_checkpoint.pth +
+    inv_norm_stats.pth) ODER kurzes Training auf dem Synth-Cache
+    (nn_train_samples, Band train_radius/train_current wie FFNN Phase 1).
+    Speichert das neue NN als tdem_results/gpu_inv_nn_ckpt.pth +
+    inv_norm_stats.pth + gpu_inv_nn_final.pth (naechster Lauf: nn_ckpt setzen).
+    Rueckgabe: (inv_model, inv_norm)."""
+    import torch
+    ckpt = cfg.get("nn_ckpt")
+    model_file = norm_file = None
+    if ckpt:
+        if os.path.isdir(ckpt):
+            for cand in ("inversion_mlp_final.pth", "tdem_inversion_checkpoint.pth"):
+                p = os.path.join(ckpt, cand)
+                if os.path.exists(p):
+                    model_file = p
+                    break
+            norm_file = os.path.join(ckpt, "inv_norm_stats.pth")
+        elif os.path.isfile(ckpt):
+            model_file = ckpt
+            norm_file = os.path.join(os.path.dirname(ckpt) or ".",
+                                     "inv_norm_stats.pth")
+    if model_file and os.path.exists(model_file) and norm_file and os.path.exists(norm_file):
+        model = m.TDEMInversionMLP(n_time_channels=len(times),
+                                   n_model_params=n_layer,
+                                   hidden_dims=tuple(cfg["nn_hidden_dims"]))
+        sd = torch.load(model_file, map_location=device, weights_only=False)
+        if isinstance(sd, dict) and "model_state" in sd:
+            sd = sd["model_state"]
+        try:
+            model.load_state_dict(sd)
+        except RuntimeError as e:
+            raise SystemExit(
+                f"NN-Checkpoint {model_file} passt nicht zu n_times={len(times)}, "
+                f"n_layer={n_layer}, hidden={tuple(cfg['nn_hidden_dims'])}: {e}")
+        model.to(device).eval()
+        inv_norm = torch.load(norm_file, map_location="cpu", weights_only=False)
+        print(f"NN-Warmstart: Checkpoint geladen: {model_file} "
+              f"(+ {os.path.basename(norm_file)})")
+        return model, inv_norm
+    if ckpt:
+        print(f"NN-Warmstart: {ckpt} nicht gefunden/vollstaendig -> trainiere neu ...")
+    else:
+        print(f"NN-Warmstart: kein nn_ckpt -> kurzes one-pass-Training "
+              f"({cfg['nn_train_samples']} Proben, {cfg['nn_epochs']} Epochen) ...")
+    n_tr = int(cfg["nn_train_samples"])
+    cache_json = m.training_cache_name(n_tr, cfg["seed"], tuple(cfg["sigma_range"]))
+    models, responses, radii, currents = m.generate_training_data_1d(
+        n_samples=n_tr, times=times,
+        src_location=src_location, rx_location=rx_location,
+        thicknesses=thicknesses, sigma_range=tuple(cfg["sigma_range"]),
+        radius=tuple(cfg["train_radius"]), current=tuple(cfg["train_current"]),
+        n_workers=None, seed=cfg["seed"], cache_json=cache_json,
+        frac_realistic=cfg.get("frac_realistic_train", 0.60),
+        frac_anomaly=cfg.get("frac_anomaly_train", 0.05),
+        frac_jumpy=cfg.get("frac_jumpy_train", 0.10))
+    os.makedirs("tdem_results", exist_ok=True)
+    ckpt_file = os.path.join("tdem_results", "gpu_inv_nn_ckpt.pth")
+    model, losses, inv_norm, metrics = m.train_inversion_mlp(
+        responses=responses, models=models, times=times,
+        n_model_params=n_layer, n_time_channels=len(times),
+        epochs=int(cfg["nn_epochs"]), batch_size=int(cfg["nn_batch_size"]),
+        lr=float(cfg["nn_lr"]), device=device,
+        hidden_dims=tuple(cfg["nn_hidden_dims"]),
+        radii=radii, currents=currents, seed=cfg["seed"],
+        split=(0.6, 0.2, 0.2),
+        checkpoint_every=max(25, int(cfg["nn_epochs"]) + 1),
+        checkpoint_file=ckpt_file, train_noise=True,
+        n_stacks_train=(256.0, 4096.0), noise_floor_k=cfg["noise_floor_k"],
+        loss_type="rms")
+    torch.save(model.state_dict(),
+               os.path.join("tdem_results", "gpu_inv_nn_final.pth"))
+    print(f"  test-RMSE log10(sigma) = {metrics['test_rmse_log10_sigma']:.4f}; "
+          f"gespeichert: {ckpt_file} + inv_norm_stats.pth + gpu_inv_nn_final.pth "
+          f"(naechster Lauf: nn_ckpt='tdem_results')")
+    return model, inv_norm
+
+
 def main():
     import torch
     ap = argparse.ArgumentParser()
@@ -239,6 +335,15 @@ def main():
                          "Raster/Zeit/Sigma-Range werden aus dem meta-Header uebernommen")
     ap.add_argument("--n-max", type=int, default=None,
                     help="nur die ersten N Proben aus --training-json (Default: CFG n_max)")
+    ap.add_argument("--nn-warmstart", action="store_true", default=None,
+                    help="GPU-Inv mit best-of-N one-pass warmstarten (m0_warm, warm_frac=1)")
+    ap.add_argument("--nn-ckpt", default=None,
+                    help="Laufordner oder .pth des one-pass-NN (inversion_mlp_final.pth + "
+                         "inv_norm_stats.pth); ohne Angabe -> kurzes Training auf Synth-Cache")
+    ap.add_argument("--nn-train-samples", type=int, default=None)
+    ap.add_argument("--nn-epochs", type=int, default=None)
+    ap.add_argument("--nn-bestof-n", type=int, default=None)
+    ap.add_argument("--nn-hybrid-iter", type=int, default=None)
     ap.add_argument("--radius", default=None,
                     help="Loop-Radius (m): Skalar (fix, z. B. 50) ODER Bereich 'min:max' "
                          "(z. B. 10:100, log-uniform je Probe wie im FFNN-Training); Default aus CFG")
@@ -269,6 +374,14 @@ def main():
     if args.synth is None: args.synth = int(cfg.get("synth_n", 0) or 0)
     if args.training_json is None: args.training_json = cfg.get("training_json")
     if args.n_max is None: args.n_max = int(cfg.get("n_max", 200))
+    if args.nn_warmstart is None: args.nn_warmstart = bool(cfg.get("nn_warmstart", False))
+    if args.nn_ckpt is None: args.nn_ckpt = cfg.get("nn_ckpt")
+    for k, v in (("nn_train_samples", args.nn_train_samples),
+                 ("nn_epochs", args.nn_epochs),
+                 ("nn_bestof_n", args.nn_bestof_n),
+                 ("nn_hybrid_iter", args.nn_hybrid_iter)):
+        if v is not None:
+            cfg[k] = v
     for k, v in (("n_stacks", args.n_stacks), ("n_iter", args.n_iter),
                  ("n_starts", args.n_starts), ("reg_type", args.reg_type),
                  ("reg_alpha_x", args.reg_alpha_x), ("ff_dtype", args.ff_dtype),
@@ -419,6 +532,13 @@ def main():
     print(f"  {len(groups)} Geometrie-Gruppe(n): "
           + ", ".join(f"R={r:g}m/I={i:g}A x{len(ix)}" for (r, i), ix in groups.items()))
 
+    # Optionaler NN-Warmstart (best-of-N one-pass) - nachtraeglich, da die
+    # Branches oben times/thicknesses/n_layer aus dem Cache-meta setzen koennen
+    inv_model = inv_norm = None
+    if args.nn_warmstart:
+        inv_model, inv_norm = _load_or_train_nn(
+            cfg, times, thicknesses, n_layer, src_location, rx_location, device)
+
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     results = []
     t0 = time.time()
@@ -449,24 +569,41 @@ def main():
         for c0 in range(0, len(idxs), chunk):
             idc = idxs[c0:c0 + chunk]
             datas_c = datas[idc]
+            m0_warm, warm_frac, n_iter_use = None, 0.0, cfg["n_iter"]
+            if inv_model is not None:
+                # best-of-N one-pass je Station (ein NN-Batch + ein FF-Score-Batch),
+                # dann GPU-Inv warm: alle Starts = best-of-N + Jitter
+                r_warm = ff.invert_direct_bestof_multi(
+                    C, inv_model, inv_norm, datas_c, times, r, i, device,
+                    dead_time=te, n_stacks=cfg["n_stacks"],
+                    noise_floor_k=cfg["noise_floor_k"],
+                    sigma_bounds=tuple(cfg["sigma_range"]),
+                    n_bestof=int(cfg["nn_bestof_n"]),
+                    chan_weight=cfg["chan_weight"], w_clip=cfg["w_clip"],
+                    seed=cfg["seed"] + c0)
+                m0_warm = np.array([rr["sigma_best"] for rr in r_warm])
+                warm_frac, n_iter_use = 1.0, int(cfg["nn_hybrid_iter"])
             print(f"  Chunk {c0//chunk + 1}: {len(idc)} Stationen x "
-                  f"{cfg['n_starts']} Starts (1 GPU-Batch)...")
+                  f"{cfg['n_starts']} Starts (1 GPU-Batch, n_iter={n_iter_use}"
+                  + (", WARMSTART best-of-N" if m0_warm is not None else ", kalt")
+                  + ")...")
             res = ff.invert_ffnn_multi(
                 C, datas_c, times, r, i, device,
                 dead_time=te, n_stacks=cfg["n_stacks"],
                 noise_floor_k=cfg["noise_floor_k"],
                 sigma_bounds=tuple(cfg["sigma_range"]),
-                n_starts=cfg["n_starts"], n_iter=cfg["n_iter"],
+                n_starts=cfg["n_starts"], n_iter=n_iter_use,
                 lr=cfg["inv_lr"], reg_alpha_x=cfg["reg_alpha_x"],
                 reg_alpha_s=cfg["reg_alpha_s"], w_clip=cfg["w_clip"],
-                m0_warm=None,                      # KEIN NN - rein klassisch
+                m0_warm=m0_warm,                  # None = rein klassisch (kalt)
                 seed=cfg["seed"] + c0,
                 early_stop_patience=cfg["early_stop_patience"],
                 early_stop_tol=cfg["early_stop_tol"],
                 chan_weight=cfg["chan_weight"],
                 optimizer=cfg["optimizer"], beta0=cfg["beta0"],
                 beta_cooling=cfg["beta_cooling"], beta_min=cfg["beta_min"],
-                reg_type=cfg["reg_type"], warm_frac=0.0,   # alle Starts random
+                reg_type=cfg["reg_type"], warm_frac=warm_frac,
+                warm_jitter=float(cfg.get("nn_warm_jitter", 0.3)),  # kalt: warm_frac=0
                 focus_top_m=cfg["focus_top_m"],
                 focus_bottom_m=cfg["focus_bottom_m"],
                 focus_w_out=cfg["focus_w_out"],
