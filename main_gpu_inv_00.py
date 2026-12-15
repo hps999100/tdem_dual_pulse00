@@ -1,0 +1,387 @@
+# -*- coding: utf-8 -*-
+"""GPU-Inversion OHNE neuronales Netz: reine SimPEG-1D-Inversion auf der GPU.
+
+Nutzt den exakten torch-FF (ff_forward_torch aus main_FFNN_00) + Autograd:
+L2/L1-Tikhonov auf log10(sigma) + Datenmisfit in log10|dB/dt|, Multi-Start als
+eine (M*n_starts, n_layer)-Batch -> TAUSENDE Stationen pro Iterationsschritt
+parallel auf der GPU (M Stationen x S Starts in EINEM FF-Durchlauf).
+Kein warm start (m0_warm=None): klassische Inversion, nur GPU-beschleunigt.
+
+Stationen werden nach Geometrie (R, I) gruppiert (C haengt von R/I ab);
+innerhalb einer Gruppe in Chunks (CFG["chunk_stations"]) gegen VRAM-Limit.
+
+Eingabe --stations:
+  Fall A: EINE Datei, Header-Zeile, erste Spalte Zeit (s), dann je Station
+          eine Spalte dB/dt. Einheit aus Header ([T/s], [nT/s], [pT/s],
+          [mT/s], [uT/s]) - FGM3D liefert B/dt = dB/dt in T/s; Datei evtl.
+          nT/s (-> /1e9) oder pT/s (-> /1e12). Ohne Unit-Header: Heuristik
+          (Median |dB/dt| > 1e-3 -> nT/s). Optionale Spalten r/i = Geometrie
+          je Station, sonst --radius/--current.
+  Fall B: Verzeichnis -> eine Datei pro Station (2 Spalten: t, dB/dt).
+Feldkurven werden log-log auf die Modell-Zeiten interpoliert.
+
+Ausgabe --out: <out>.json (Config + Ergebnis je Station) + <out>.npz
+(models, p16, p84, datas, dpred, radii, currents) + Plots (Profile, Datenfit).
+
+Aufruf:  python main_gpu_inv_00.py --stations daten/stationen.csv --out tdem_results/gpu_inv
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+# --- Stale-Guard (NUR Warnung, kein Abbruch) ---
+import hashlib as _hl
+_SCRIPT = os.path.abspath(__file__)
+_SDIR = os.path.dirname(_SCRIPT)
+print(f"Skript: {_SCRIPT}")
+print(f"SHA1:   {_hl.sha1(open(_SCRIPT, 'rb').read()).hexdigest()[:12]}")
+try:
+    import subprocess as _sp
+    _head = _sp.run(["git", "rev-parse", "--short", "HEAD"],
+                    capture_output=True, text=True, cwd=_SDIR).stdout.strip()
+    if _head:
+        print(f"git HEAD: {_head}")
+except Exception:
+    pass
+if not (os.path.isdir(os.path.join(_SDIR, ".git"))
+        or os.path.isfile(os.path.join(_SDIR, "TDEM_REPO_OK"))) \
+        and os.environ.get("TDEM_ALLOW_NONREPO") != "1":
+    print("WARNUNG (Stale-Guard): kein .git/TDEM_REPO_OK im Skript-Ordner -\n"
+          f"  {_SCRIPT}\n"
+          "  Version anhand der SHA1 oben pruefen. Caches liegen "
+          "CWD-relativ in ./tdem_results/. Feld-Laptop ohne git darf so laufen.")
+# --- Ende Stale-Guard ---
+
+sys.path.insert(0, _SDIR)
+import main_clean_00 as m
+import main_FFNN_00 as ff   # torch-FF + invert_ffnn_multi (main() ist ge-guarded)
+
+# =============================================================================
+# ALLE EINSTELLUNGEN in einem Block
+# =============================================================================
+CFG = {
+    # Schichtraster/Zeitkanäle wie im FF-Training (FF-Konstanten passen dazu)
+    "z_multiplier": 1.25, "first_layer": 0.39, "z_max": 265.0, "n_layer": 24,
+    "n_times": 40, "t_max_s": 0.05,
+    # Sensor/Rauschen (FGM3D, 20 pT/sqrt(Hz), BW 4000 Hz - siehe main_clean_00)
+    "n_stacks": 1024, "noise_floor_k": 3.0,
+    "ff_dtype": "complex64",          # fp32 reicht (rel. Fehler ~1e-6)
+    # Inversion (rein klassisch auf GPU, KEIN NN, kein warm start)
+    "n_starts": 4, "n_iter": 150, "inv_lr": 0.05,
+    "reg_type": "l1",                    # "l1" (kantenerhaltend) oder "l2"
+    "reg_alpha_x": 0.02, "reg_alpha_s": 0.0,
+    "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,
+    "optimizer": "nadam", "w_clip": 1e4, "chan_weight": "equal",
+    "early_stop_patience": 25, "early_stop_tol": 5e-4,
+    "sigma_range": (1e-4, 10.0),        # Bounds wie im Training
+    "chunk_stations": 256,              # Stationen pro FFNN-Batch (VRAM-Schranke)
+    "seed": 42,
+    # Fokus-Fenster fuer Reg-Gewichtung + Auswertung (grau in Plots)
+    "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
+}
+
+_UNIT_FACTOR = {"t/s": 1.0, "nt/s": 1e9, "pt/s": 1e12, "mt/s": 1e3,
+                "ut/s": 1e6, "µt/s": 1e6, "us/s": 1e6}
+
+
+def read_stations(path, default_radius, default_current):
+    """Liest Feld-Stationen. Rueckgabe:
+    times (n_t,), datas (N, n_t) in T/s, radii (N,), currents (N,), names (N,).
+    Siehe Modul-Docstring fuer die Formate."""
+    def _load_numeric(fname):
+        with open(fname, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f if ln.strip()
+                     and not ln.lstrip().startswith("#")]
+        if not lines:
+            raise ValueError(f"{fname}: leer")
+        header = None
+        first = lines[0].replace(",", " ").replace(";", " ").split()
+        try:
+            [float(x) for x in first]
+        except ValueError:
+            header = lines[0].lower()
+            lines = lines[1:]
+        rows = [[float(x) for x in ln.replace(",", " ").replace(";", " ").split()]
+                for ln in lines]
+        return header, np.array(rows, dtype=np.float64)
+
+    def _unit_factor(header, vals, fname):
+        # Einheit aus Header (z. B. "db/dt [nt/s]"), sonst Heuristik
+        if header:
+            h = header.lower()
+            for u, fac in _UNIT_FACTOR.items():
+                if u in h:
+                    return fac
+        med = np.median(np.abs(vals[np.abs(vals) > 0])) if np.any(vals != 0) else 0.0
+        if med > 1e-3:
+            print(f"  Hinweis {fname}: Median |dB/dt| = {med:.3e} > 1e-3 -> "
+                  f"nehme nT/s an (teile durch 1e9)")
+            return 1e9
+        return 1.0   # T/s
+
+    if os.path.isdir(path):
+        files = sorted(os.path.join(path, f) for f in os.listdir(path)
+                       if f.lower().endswith((".txt", ".csv", ".dat")))
+        if not files:
+            raise ValueError(f"{path}: keine Stations-Dateien gefunden")
+        times, curves, radii, currents, names = None, [], [], [], []
+        for f in files:
+            header, arr = _load_numeric(f)
+            fac = _unit_factor(header, arr[:, 1], os.path.basename(f))
+            t, d = arr[:, 0], arr[:, 1] / fac
+            order = np.argsort(t)
+            if times is None:
+                times = t[order]
+            curves.append(d[order])
+            radii.append(float(default_radius))
+            currents.append(float(default_current))
+            names.append(os.path.splitext(os.path.basename(f))[0])
+        datas = np.array([np.interp(times, times, c) for c in curves])  # gleiche t
+        return times, datas, np.array(radii), np.array(currents), names
+
+    # Fall A: eine Datei, viele Stationen
+    header, arr = _load_numeric(path)
+    fac = _unit_factor(header, arr[:, 1:], os.path.basename(path))
+    times = arr[:, 0]
+    order = np.argsort(times)
+    times = times[order]
+    datas = arr[order, 1:] / fac
+    names = [f"sta{j}" for j in range(datas.shape[1])]
+    radii = np.full(datas.shape[1], float(default_radius))
+    currents = np.full(datas.shape[1], float(default_current))
+    if header:
+        h = header.replace(",", " ").replace(";", " ").split()
+        for j, col in enumerate(h[1:]):
+            if col in ("r", "radius", "radius_m") and j < datas.shape[1]:
+                # r/i als eigene Spalten hinter den Daten? -> hier: Namen-Mapping
+                pass
+    return times, datas, radii, currents, names
+
+
+def main():
+    import torch
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stations", required=True,
+                    help="CSV/TXT (t + dB/dt je Station) ODER Verzeichnis (eine Datei pro Station)")
+    ap.add_argument("--radius", type=float, default=50.0, help="Loop-Radius (m), falls nicht je Station")
+    ap.add_argument("--current", type=float, default=5.0, help="Sendestrom (A), falls nicht je Station")
+    ap.add_argument("--out", default=os.path.join("tdem_results", "gpu_inv"))
+    ap.add_argument("--n-stacks", type=float, default=None)
+    ap.add_argument("--n-iter", type=int, default=None)
+    ap.add_argument("--n-starts", type=int, default=None)
+    ap.add_argument("--reg-type", default=None, choices=["l1", "l2"])
+    ap.add_argument("--reg-alpha-x", type=float, default=None)
+    ap.add_argument("--ff-dtype", default=None, choices=["complex64", "complex128"])
+    args = ap.parse_args()
+
+    cfg = dict(CFG)
+    for k, v in (("n_stacks", args.n_stacks), ("n_iter", args.n_iter),
+                 ("n_starts", args.n_starts), ("reg_type", args.reg_type),
+                 ("reg_alpha_x", args.reg_alpha_x), ("ff_dtype", args.ff_dtype)):
+        if v is not None:
+            cfg[k] = v
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Geraet: {device}")
+    if device == "cuda":
+        print(f"GPU: {torch.cuda.get_device_name(0)}, "
+              f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
+
+    # Raster/Zeitkanäle wie im FF-Training
+    times = np.logspace(-5, np.log10(cfg["t_max_s"]), cfg["n_times"])
+    thicknesses = m.make_fixed_layer_mesh(
+        cfg["z_multiplier"], cfg["first_layer"], cfg["z_max"])
+    n_layer = len(thicknesses) + 1
+    src_location = np.array([0.0, 0.0, 0.5])
+    rx_location = np.array([0.0, 0.0, 0.5])
+
+    print(f"Lese Stationen: {args.stations} ...")
+    t_field, datas_field, radii, currents, names = read_stations(
+        args.stations, args.radius, args.current)
+    N = datas_field.shape[0]
+    print(f"  {N} Stationen, {len(t_field)} Feld-Zeiten "
+          f"({t_field[0]:.2e}..{t_field[-1]:.2e} s)")
+    # log-log auf Modell-Zeiten interpolieren (ausserhalb: 1e-300 -> maskiert)
+    lt_m = np.log10(times)
+    lt_f = np.log10(t_field)
+    datas = np.empty((N, len(times)))
+    for j in range(N):
+        d = datas_field[j]
+        sgn = np.sign(d[d != 0][0]) if np.any(d != 0) else 1.0
+        datas[j] = np.interp(lt_m, lt_f, d, left=sgn * 1e-300, right=sgn * 1e-300)
+
+    # Geometrie-Gruppen (C haengt von R/I ab)
+    groups = {}
+    for j in range(N):
+        groups.setdefault((round(float(radii[j]), 3), round(float(currents[j]), 3)),
+                          []).append(j)
+    print(f"  {len(groups)} Geometrie-Gruppe(n): "
+          + ", ".join(f"R={r:g}m/I={i:g}A x{len(ix)}" for (r, i), ix in groups.items()))
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    results = []
+    t0 = time.time()
+    for (r, i), idxs in groups.items():
+        print(f"\n--- Geometrie R={r:g} m, I={i:g} A: {len(idxs)} Stationen ---")
+        sim = ff.build_simpeg_sim(thicknesses, times, src_location, rx_location, r, i)
+        C = ff.extract_forward_constants(sim, device, dtype=cfg["ff_dtype"])
+        te = float(m.turnoff_exclusion_time(r, i)["t_excl"])
+        nd = m.compute_noise_dt(times, n_stacks=cfg["n_stacks"])
+        print(f"  Totzeit t_excl={te*1e6:.1f} us; Konstanten dtype={C['C0s'].dtype}")
+        chunk = int(cfg["chunk_stations"])
+        for c0 in range(0, len(idxs), chunk):
+            idc = idxs[c0:c0 + chunk]
+            datas_c = datas[idc]
+            print(f"  Chunk {c0//chunk + 1}: {len(idc)} Stationen x "
+                  f"{cfg['n_starts']} Starts (1 GPU-Batch)...")
+            res = ff.invert_ffnn_multi(
+                C, datas_c, times, r, i, device,
+                dead_time=te, n_stacks=cfg["n_stacks"],
+                noise_floor_k=cfg["noise_floor_k"],
+                sigma_bounds=tuple(cfg["sigma_range"]),
+                n_starts=cfg["n_starts"], n_iter=cfg["n_iter"],
+                lr=cfg["inv_lr"], reg_alpha_x=cfg["reg_alpha_x"],
+                reg_alpha_s=cfg["reg_alpha_s"], w_clip=cfg["w_clip"],
+                m0_warm=None,                      # KEIN NN - rein klassisch
+                seed=cfg["seed"] + c0,
+                early_stop_patience=cfg["early_stop_patience"],
+                early_stop_tol=cfg["early_stop_tol"],
+                chan_weight=cfg["chan_weight"],
+                optimizer=cfg["optimizer"], beta0=cfg["beta0"],
+                beta_cooling=cfg["beta_cooling"], beta_min=cfg["beta_min"],
+                reg_type=cfg["reg_type"], warm_frac=0.0,   # alle Starts random
+                focus_top_m=cfg["focus_top_m"],
+                focus_bottom_m=cfg["focus_bottom_m"],
+                focus_w_out=cfg["focus_w_out"])
+            for j, rj in zip(idc, res):
+                with torch.no_grad():
+                    dpred = ff.ff_forward_torch(
+                        torch.as_tensor(
+                            np.log10(np.clip(rj["sigma_best"], *cfg["sigma_range"]))
+                            * ff.LN10, dtype=torch.float64 if C["C0s"].dtype == torch.complex128
+                            else torch.float32, device=device)[None, :], C)
+                results.append({
+                    "name": names[j], "radius_m": float(radii[j]),
+                    "current_A": float(currents[j]),
+                    "sigma_best": rj["sigma_best"].tolist(),
+                    "p16": rj["p16"].tolist(), "p84": rj["p84"].tolist(),
+                    "loss_starts": rj["loss_starts"],
+                    "n_usable_channels": rj["n_usable_channels"],
+                    "runtime_s": rj["runtime_s"], "t_excl_s": te,
+                    "data": datas[j].tolist(),
+                    "dpred": dpred.cpu().numpy()[0].tolist(),
+                    "noise_dt": nd.tolist(),
+                })
+        print(f"  Geometrie fertig ({time.time() - t0:.1f} s kum.)")
+
+    # --- Speichern ---
+    out_json = args.out + ".json"
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump({"config": cfg, "n_stations": len(results),
+                   "total_runtime_s": round(time.time() - t0, 1),
+                   "stations": results}, f, indent=2, default=str)
+    out_npz = args.out + ".npz"
+    np.savez_compressed(
+        out_npz,
+        models=np.array([r["sigma_best"] for r in results]),
+        p16=np.array([r["p16"] for r in results]),
+        p84=np.array([r["p84"] for r in results]),
+        datas=np.array([r["data"] for r in results]),
+        dpred=np.array([r["dpred"] for r in results]),
+        radii=np.array([r["radius_m"] for r in results]),
+        currents=np.array([r["current_A"] for r in results]),
+        names=np.array([r["name"] for r in results]),
+        thicknesses=thicknesses, times=times)
+    print(f"\nGespeichert: {out_json} + {out_npz} "
+          f"({len(results)} Stationen in {time.time() - t0:.1f} s, "
+          f"~{(time.time() - t0) / max(len(results), 1) * 1e3:.1f} ms/Station)")
+
+    # --- Plots: Profile (p16/p84-Band + best) + Datenfit (erste Stationen) ---
+    import matplotlib.pyplot as plt
+    ftop, fbot = cfg["focus_top_m"], cfg["focus_bottom_m"]
+    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
+
+    def _prof(ax, r):
+        z, s = m._model_to_depth_profile(np.array(r["sigma_best"]), thicknesses)
+        ax.fill_betweenx(-z, r["p16"], r["p84"], color="tab:red", alpha=0.25,
+                        label="p16-p84")
+        ax.plot(s, -z, "r-", lw=1.8, label="GPU-Inv (best of starts)")
+        if fbot < 1e8:
+            zbot = -(zb[-1] + 50.0)
+            ax.axhspan(-ftop, 0.0, color="grey", alpha=0.15)
+            ax.axhspan(-fbot, zbot, color="grey", alpha=0.15)
+        ax.set_xscale("log")
+        ax.set_ylim(zbot * 1.03, 5.0)
+        ax.set_xlabel("sigma (S/m)")
+        ax.set_ylabel("Tiefe (m)")
+        ax.set_title(f"{r['name']} (R={r['radius_m']:g} m, I={r['current_A']:g} A, "
+                     f"{r['n_usable_channels']}/{cfg['n_times']} Kan.)", fontsize=8)
+        ax.grid(True, alpha=0.3)
+
+    n_show = min(12, len(results))
+    ncols = 4
+    nrows = int(np.ceil(n_show / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3.2 * nrows),
+                             squeeze=False)
+    for k in range(nrows * ncols):
+        ax = axes[k // ncols][k % ncols]
+        if k < n_show:
+            _prof(ax, results[k])
+        else:
+            ax.axis("off")
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower right")
+    fig.suptitle(f"GPU-Inversion (rein SimPEG-FF, L{cfg['reg_type']}, "
+                 f"alpha_x={cfg['reg_alpha_x']:g}) - {len(results)} Stationen, "
+                 f"{cfg['n_starts']} Starts, {cfg['n_iter']} Iterationen")
+    fig.tight_layout()
+    fig.savefig(args.out + "_profile.png", dpi=200)
+    fig.savefig(args.out + "_profile.pdf")
+
+    # Datenfit: beobachtetes dB/dt vs FF(invertiertes Modell), erste 6 Stationen
+    n_fit = min(6, len(results))
+    ncols = 3
+    nrows = int(np.ceil(n_fit / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 3.2 * nrows),
+                             squeeze=False)
+    for k in range(nrows * ncols):
+        ax = axes[k // ncols][k % ncols]
+        if k < n_fit:
+            r = results[k]
+            d = np.array(r["data"])
+            dp = np.array(r["dpred"])
+            nd = np.array(r["noise_dt"])
+            te = r["t_excl_s"]
+            use = (times >= te) & (np.abs(d) >= cfg["noise_floor_k"] * nd)
+            ax.plot(times, np.abs(d), "o", ms=3, color="gray", label="beobachtet")
+            ax.plot(times[use], np.abs(dp)[use], "r-", lw=1.5,
+                    label="FF(GPU-Inv)")
+            ax.plot(times, 3 * nd, "k--", lw=1, label="3*noise_dt")
+            ax.axvline(te, color="k", lw=0.8, ls=":")
+            ax.set_xscale("log"); ax.set_yscale("log")
+            ax.set_xlabel("t (s)"); ax.set_ylabel("|dB/dt| (T/s)")
+            ax.set_title(r["name"], fontsize=8)
+            ax.grid(True, alpha=0.3)
+        else:
+            ax.axis("off")
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower right")
+    fig.suptitle("Datenfit: beobachtet vs FF(GPU-Inversion)")
+    fig.tight_layout()
+    fig.savefig(args.out + "_fit.png", dpi=200)
+    fig.savefig(args.out + "_fit.pdf")
+    print(f"Plots: {args.out}_profile.png/.pdf, {args.out}_fit.png/.pdf")
+
+    if "inline" in matplotlib.get_backend().lower() or "ipykernel" in matplotlib.get_backend().lower() \
+            or sys.flags.interactive:
+        plt.show()
+
+
+if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
+    main()
