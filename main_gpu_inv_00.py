@@ -28,6 +28,11 @@ Aufruf:  python main_gpu_inv_00.py --stations daten/stationen.csv --out tdem_res
               --out tdem_results/gpu_inv_bench   # FFNN-Benchmark-Kurven als Stationen
          python main_gpu_inv_00.py --training-json tdem_results/training_data_n50000_s42_sig0.0001-10.json \
               --n-max 100 --out tdem_results/gpu_inv_train_smoke   # Trainings-Cache-Proben als Stationen
+         python main_gpu_inv_00.py --synth 20 --out tdem_results/gpu_inv_synth20
+              # 20 synthetische Proben WIE IM FFNN (Cache wenn vorhanden, sonst via SimPEG
+              # neu erstellt), feste Geometrie --radius/--current (Default 50 m / 5 A)
+         python main_gpu_inv_00.py --synth 20 --radius 10:100 --current 1:20 ...
+              # zusaetzlich mit Geometrie-Band (log-uniform je Probe wie im FFNN-Training)
 """
 import argparse
 import json
@@ -94,7 +99,9 @@ CFG = {
     "stations": None,            # Stations-Datei/Verzeichnis (Feld)
     "ffnn_json": None,           # oder: ffnn_results.json eines FFNN-Laufs
     "out": os.path.join("tdem_results", "gpu_inv"),
-    "radius": 50.0, "current": 5.0,   # nur fuer --stations ohne Geometrie-Spalten
+    "radius": 50.0, "current": 5.0,   # Skalar (fix, z. B. 50.0) ODER [min, max] als Bereich
+                                     # (log-uniform je Probe wie im FFNN-Training);
+                                     # --stations braucht Skalar (feste Geometrie je Datei)
     "synth_n": 0,                    # >0: N synthetische Stationen bei fester Geometrie (radius/current)
                                      #     erzeugen/laden (Cache wie im FFNN) und invertieren
     "training_json": None,           # oder: Trainings-Cache (training_data_n...json) - erste
@@ -106,6 +113,30 @@ CFG = {
 
 _UNIT_FACTOR = {"t/s": 1.0, "nt/s": 1e9, "pt/s": 1e12, "mt/s": 1e3,
                 "ut/s": 1e6, "µt/s": 1e6, "us/s": 1e6}
+
+
+def _geo_val(v):
+    """Geometrie-Eingabe -> float (fix) oder (min, max)-Tupel (Bereich).
+    Akzeptiert Skalar, 'min:max'-String (CLI) oder [min, max]-Liste (CFG).
+    Bereich = log-uniform je Probe, genau wie radius/current im FFNN-Training
+    (generate_training_data_1d)."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        if ":" in v:
+            a, b = v.split(":", 1)
+            return (float(a), float(b))
+        return float(v)
+    if isinstance(v, (tuple, list)):
+        return (float(v[0]), float(v[1]))
+    return float(v)
+
+
+def _geo_tag(g):
+    """Tag fuer Datei-/Cache-Namen: fix -> '50', Bereich -> '10-100'."""
+    if isinstance(g, tuple):
+        return f"{g[0]:g}-{g[1]:g}"
+    return f"{g:g}"
 
 
 def read_stations(path, default_radius, default_current):
@@ -191,16 +222,21 @@ def main():
                     help="ffnn_results.json: FFNN-Benchmark-Kurven als Stationen uebernehmen "
                          "(inkl. true_model -> Faktor-Vergleich vs GPU-Inv)")
     ap.add_argument("--synth", type=int, default=None,
-                    help="N synthetische Stationen bei fester Geometrie (radius/current): "
-                         "Cache lesen wenn vorhanden, sonst via SimPEG erstellen (wie FFNN)")
+                    help="N synthetische Stationen WIE IM FFNN aufbauen (Sample-Size): Cache lesen "
+                         "wenn vorhanden, sonst via SimPEG erstellen. Geometrie = --radius/--current: "
+                         "Skalar -> fix (eine Gruppe, max. parallel); Bereich 'min:max' -> log-uniform "
+                         "je Probe wie im FFNN-Training (jede Probe eigene Gruppe)")
     ap.add_argument("--training-json", default=None,
                     help="Trainings-Cache JSON (training_data_n...json): erste --n-max Proben "
                          "(responses/radii/currents/models) als Stationen invertieren; "
                          "Raster/Zeit/Sigma-Range werden aus dem meta-Header uebernommen")
     ap.add_argument("--n-max", type=int, default=None,
                     help="nur die ersten N Proben aus --training-json (Default: CFG n_max)")
-    ap.add_argument("--radius", type=float, default=None, help="Loop-Radius (m); Default aus CFG")
-    ap.add_argument("--current", type=float, default=None, help="Sendestrom (A); Default aus CFG")
+    ap.add_argument("--radius", default=None,
+                    help="Loop-Radius (m): Skalar (fix, z. B. 50) ODER Bereich 'min:max' "
+                         "(z. B. 10:100, log-uniform je Probe wie im FFNN-Training); Default aus CFG")
+    ap.add_argument("--current", default=None,
+                    help="Sendestrom (A): Skalar (z. B. 5) ODER Bereich 'min:max'; Default aus CFG")
     ap.add_argument("--out", default=None, help="Ausgabepraefix; Default aus CFG")
     ap.add_argument("--n-stacks", type=float, default=None)
     ap.add_argument("--n-iter", type=int, default=None)
@@ -218,6 +254,8 @@ def main():
     # CLI hat Vorrang, sonst Default aus dem Settings-Block (CFG) oben
     if args.radius is None: args.radius = cfg.get("radius", 50.0)
     if args.current is None: args.current = cfg.get("current", 5.0)
+    radius_g = _geo_val(args.radius)       # float (fix) oder (min, max)
+    current_g = _geo_val(args.current)
     if args.out is None: args.out = cfg.get("out", os.path.join("tdem_results", "gpu_inv"))
     if args.stations is None: args.stations = cfg.get("stations")
     if args.ffnn_json is None: args.ffnn_json = cfg.get("ffnn_json")
@@ -257,12 +295,12 @@ def main():
         cache_json = os.path.join(
             "tdem_results",
             f"synth_data_n{n_synth}_s{cfg['seed']}_sig{cfg['sigma_range'][0]:g}-"
-            f"{cfg['sigma_range'][1]:g}_r{args.radius:g}_i{args.current:g}.json")
+            f"{cfg['sigma_range'][1]:g}_r{_geo_tag(radius_g)}_i{_geo_tag(current_g)}.json")
         models_s, responses_s, radii_s, currents_s = m.generate_training_data_1d(
             n_samples=n_synth, times=times,
             src_location=src_location, rx_location=rx_location,
             thicknesses=thicknesses, sigma_range=tuple(cfg["sigma_range"]),
-            radius=float(args.radius), current=float(args.current),
+            radius=radius_g, current=current_g,   # Skalar ODER (min, max)-Bereich
             n_workers=None, seed=cfg["seed"], cache_json=cache_json,
             frac_realistic=cfg.get("frac_realistic_train", 0.60),
             frac_anomaly=cfg.get("frac_anomaly_train", 0.05),
@@ -272,8 +310,8 @@ def main():
         radii = np.asarray(radii_s); currents = np.asarray(currents_s)
         names = [f"synth{j}" for j in range(len(models_s))]
         true_models = list(models_s)
-        print(f"Synth-Stationen: {len(models_s)} bei R={args.radius:g} m, "
-              f"I={args.current:g} A (Cache: {os.path.basename(cache_json)})")
+        print(f"Synth-Stationen: {len(models_s)} bei R={_geo_tag(radius_g)} m, "
+              f"I={_geo_tag(current_g)} A (Cache: {os.path.basename(cache_json)})")
     elif args.training_json:
         # Trainings-Cache (training_data_n...json): erste n_max Proben als Stationen -
         # responses/radii/currents + true_model direkt uebernehmen; Raster, Zeiten und
@@ -328,9 +366,12 @@ def main():
     else:
         if not args.stations:
             ap.error("--stations, --ffnn-json, --synth oder --training-json angeben")
+        if isinstance(radius_g, tuple) or isinstance(current_g, tuple):
+            ap.error("--stations braucht feste Geometrie: --radius/--current als "
+                     "Skalar (kein Bereich 'min:max')")
         print(f"Lese Stationen: {args.stations} ...")
         t_field, datas_field, radii, currents, names = read_stations(
-            args.stations, args.radius, args.current)
+            args.stations, radius_g, current_g)
     N = datas_field.shape[0]
     print(f"  {N} Stationen, {len(t_field)} Feld-Zeiten "
           f"({t_field[0]:.2e}..{t_field[-1]:.2e} s)")
