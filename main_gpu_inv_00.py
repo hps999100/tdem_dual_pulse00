@@ -26,6 +26,8 @@ Ausgabe --out: <out>.json (Config + Ergebnis je Station) + <out>.npz
 Aufruf:  python main_gpu_inv_00.py --stations daten/stationen.csv --out tdem_results/gpu_inv
          python main_gpu_inv_00.py --ffnn-json tdem_results/.../ffnn_results.json \
               --out tdem_results/gpu_inv_bench   # FFNN-Benchmark-Kurven als Stationen
+         python main_gpu_inv_00.py --training-json tdem_results/training_data_n50000_s42_sig0.0001-10.json \
+              --n-max 100 --out tdem_results/gpu_inv_train_smoke   # Trainings-Cache-Proben als Stationen
 """
 import argparse
 import json
@@ -95,6 +97,9 @@ CFG = {
     "radius": 50.0, "current": 5.0,   # nur fuer --stations ohne Geometrie-Spalten
     "synth_n": 0,                    # >0: N synthetische Stationen bei fester Geometrie (radius/current)
                                      #     erzeugen/laden (Cache wie im FFNN) und invertieren
+    "training_json": None,           # oder: Trainings-Cache (training_data_n...json) - erste
+                                     #     n_max Proben als Stationen (inkl. true_model)
+    "n_max": 200,                    # wie viele Proben aus --training-json uebernommen werden
     "frac_realistic_train": 0.60, "frac_anomaly_train": 0.05,
     "frac_jumpy_train": 0.10,        # Modell-Mix wie im FFNN-Training
 }
@@ -188,6 +193,12 @@ def main():
     ap.add_argument("--synth", type=int, default=None,
                     help="N synthetische Stationen bei fester Geometrie (radius/current): "
                          "Cache lesen wenn vorhanden, sonst via SimPEG erstellen (wie FFNN)")
+    ap.add_argument("--training-json", default=None,
+                    help="Trainings-Cache JSON (training_data_n...json): erste --n-max Proben "
+                         "(responses/radii/currents/models) als Stationen invertieren; "
+                         "Raster/Zeit/Sigma-Range werden aus dem meta-Header uebernommen")
+    ap.add_argument("--n-max", type=int, default=None,
+                    help="nur die ersten N Proben aus --training-json (Default: CFG n_max)")
     ap.add_argument("--radius", type=float, default=None, help="Loop-Radius (m); Default aus CFG")
     ap.add_argument("--current", type=float, default=None, help="Sendestrom (A); Default aus CFG")
     ap.add_argument("--out", default=None, help="Ausgabepraefix; Default aus CFG")
@@ -211,6 +222,8 @@ def main():
     if args.stations is None: args.stations = cfg.get("stations")
     if args.ffnn_json is None: args.ffnn_json = cfg.get("ffnn_json")
     if args.synth is None: args.synth = int(cfg.get("synth_n", 0) or 0)
+    if args.training_json is None: args.training_json = cfg.get("training_json")
+    if args.n_max is None: args.n_max = int(cfg.get("n_max", 200))
     for k, v in (("n_stacks", args.n_stacks), ("n_iter", args.n_iter),
                  ("n_starts", args.n_starts), ("reg_type", args.reg_type),
                  ("reg_alpha_x", args.reg_alpha_x), ("ff_dtype", args.ff_dtype),
@@ -261,6 +274,36 @@ def main():
         true_models = list(models_s)
         print(f"Synth-Stationen: {len(models_s)} bei R={args.radius:g} m, "
               f"I={args.current:g} A (Cache: {os.path.basename(cache_json)})")
+    elif args.training_json:
+        # Trainings-Cache (training_data_n...json): erste n_max Proben als Stationen -
+        # responses/radii/currents + true_model direkt uebernehmen; Raster, Zeiten und
+        # Sigma-Range aus dem meta-Header (damit FF-Konstanten dazu passen).
+        tj = json.load(open(args.training_json, encoding="utf-8"))
+        tmeta = tj.get("meta", {})
+        if "t_max_s" in tmeta and "n_times" in tmeta:
+            times = np.logspace(-5, np.log10(float(tmeta["t_max_s"])),
+                                int(tmeta["n_times"]))
+            cfg["n_times"] = int(tmeta["n_times"])
+            cfg["t_max_s"] = float(tmeta["t_max_s"])
+        if tmeta.get("thicknesses"):
+            thicknesses = np.array(tmeta["thicknesses"], dtype=np.float64)
+            n_layer = len(thicknesses) + 1
+            cfg["n_layer"] = n_layer
+        if tmeta.get("sigma_range"):
+            cfg["sigma_range"] = tuple(float(x) for x in tmeta["sigma_range"])
+        n_max = max(1, int(args.n_max))
+        n_all = len(tj["models"])
+        sel = list(range(min(n_max, n_all)))
+        models_t = np.array(tj["models"], dtype=np.float64)[sel]
+        datas_field = np.array(tj["responses"], dtype=np.float64)[sel]
+        radii = np.array(tj["radii"], dtype=np.float64)[sel]
+        currents = np.array(tj["currents"], dtype=np.float64)[sel]
+        names = [f"tr{j}" for j in sel]
+        true_models = list(models_t)
+        t_field = times                  # schon Modell-Zeiten -> Interp = identity
+        print(f"Lese Stationen aus Trainings-Cache: {args.training_json} "
+              f"({len(sel)} von {n_all} Proben; R/I je Probe aus dem Cache "
+              f"(meta: R={tmeta.get('radius')}, I={tmeta.get('current')}))")
     elif args.ffnn_json:
         # Benchmark-Kurven aus ffnn_results.json als "Stationen" uebernehmen
         fj = json.load(open(args.ffnn_json, encoding="utf-8"))
@@ -284,7 +327,7 @@ def main():
               f"({len(names)} Kurven, {len(bench)} Geometrien)")
     else:
         if not args.stations:
-            ap.error("--stations, --ffnn-json oder --synth angeben")
+            ap.error("--stations, --ffnn-json, --synth oder --training-json angeben")
         print(f"Lese Stationen: {args.stations} ...")
         t_field, datas_field, radii, currents, names = read_stations(
             args.stations, args.radius, args.current)
