@@ -199,6 +199,7 @@ DEV_CONFIG = {
     "n_workers": None,                       # CPU-Kerne (None = automatisch)
     # Reproduzierbarkeit + Data Partitioning:
     "seed": 42,                              # Seed fuer Datengenerierung
+    "deterministic": True,                  # bit-genaue Reproduzierbarkeit (gleiche GPU/torch)
                                              # und Learning/Val/Test-Split
     "split": (0.6, 0.2, 0.2),                # Learning / Validation / Testing
     "radius": (10.0, 100.0),                 # Schleifenradius-Bereich in m
@@ -278,6 +279,7 @@ FULL_CONFIG = {
     "frac_jumpy_train": 0.10,             # harte Spruenge/blockig; Rest = Zufall (25 %)
     "n_workers": None,
     "seed": 42,                              # Seed Datengenerierung + Split
+    "deterministic": True,                  # bit-genaue Reproduzierbarkeit (gleiche GPU/torch)
     "split": (0.6, 0.2, 0.2),                # Learning / Validation / Testing
     "radius": (10.0, 100.0),                 # konditioniert (Bereich)
     "current": (1.0, 20.0),
@@ -2119,6 +2121,18 @@ def run_speed_benchmark(inv_model, inv_norm_stats, thicknesses, times,
     return summary
 
 
+def apply_deterministic(cfg):
+    """Bit-genaue Reproduzierbarkeit auf gleicher GPU/torch-Version:
+    deterministische CUDA-Algorithmen + CUBLAS-Workspace-Config (muss vor der
+    ersten CUDA-Matmul gesetzt sein). Config-Key "deterministic": True."""
+    if not cfg.get("deterministic", False):
+        return
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.use_deterministic_algorithms(True)
+    print("Deterministischer Modus aktiv: torch.use_deterministic_algorithms(True), "
+          "CUBLAS_WORKSPACE_CONFIG=:4096:8")
+
+
 def run_pipeline(device="cuda"):
     """Kompletter Lauf (DEV oder FULL), gesteuert ueber CONFIG.
 
@@ -2147,6 +2161,7 @@ def run_pipeline(device="cuda"):
     # Tests innen im trainierten Radius-Bereich halten (Interpolation statt
     # Extrapolation): radius_test auf hoechstens 80 % des oberen Rands klemmen
     cfg = dict(cfg)
+    apply_deterministic(cfg)
     if isinstance(cfg.get("radius"), (tuple, list)):
         cfg["radius_test"] = min(cfg.get("radius_test", cfg["radius"][0]),
                                  0.8 * cfg["radius"][1])

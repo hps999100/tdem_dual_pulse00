@@ -126,7 +126,7 @@ DEV_CONFIG = {
     "z_multiplier": 1.25, "first_layer": 0.39, "z_max": 265.0,
     "n_layer": 24,   # 23 endliche Schichten + Halbraum, Rastertiefe exakt 265 m
     "n_times": 40, "t_max_s": 0.05,
-    "n_samples": 500, "seed": 42, "split": (0.6, 0.2, 0.2),
+    "n_samples": 500, "seed": 42, "split": (0.6, 0.2, 0.2), "deterministic": True,
     "sigma_range": (1e-4, 10.0),
     "frac_realistic_train": 0.60,  # unbasiert-realistische Modelle (Trend 50/50)
     "frac_anomaly_train": 0.05,      # starke Anomalien (Floez-artig)
@@ -184,7 +184,7 @@ FULL_CONFIG = {
     "z_multiplier": 1.25, "first_layer": 0.39, "z_max": 265.0,
     "n_layer": 24,   # 23 endliche Schichten + Halbraum, Rastertiefe exakt 265 m
     "n_times": 40, "t_max_s": 0.05,
-    "n_samples": 500000, "seed": 42, "split": (0.6, 0.2, 0.2),
+    "n_samples": 500000, "seed": 42, "split": (0.6, 0.2, 0.2), "deterministic": True,
     "sigma_range": (1e-4, 10.0),
     "frac_realistic_train": 0.60,  # unbasiert-realistische Modelle (Trend 50/50)
     "frac_anomaly_train": 0.05,      # starke Anomalien (Floez-artig)
@@ -1107,6 +1107,7 @@ def main():
         print(f"GPU: {torch.cuda.get_device_name(0)}, "
               f"VRAM: {torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB")
     cfg = dict(CONFIG)
+    m.apply_deterministic(cfg)
     mode = "DEV" if DEV_MODE else "FULL"
     # Benchmark-Geometrien: Liste von (R, I); Fallback = alte Einzel-Keys.
     # R wird auf 80 % des Trainingsbereichs geklemmt (wie bisher).

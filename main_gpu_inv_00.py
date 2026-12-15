@@ -80,6 +80,7 @@ CFG = {
     "sigma_range": (1e-4, 10.0),        # Bounds wie im Training
     "chunk_stations": 256,              # Stationen pro FFNN-Batch (VRAM-Schranke)
     "seed": 42,
+    "deterministic": True,           # bit-genaue Reproduzierbarkeit (gleiche GPU/torch)
     # Fokus-Fenster fuer Reg-Gewichtung + Auswertung (grau in Plots)
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
 }
@@ -185,6 +186,7 @@ def main():
         if v is not None:
             cfg[k] = v
 
+    m.apply_deterministic(cfg)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Geraet: {device}")
     if device == "cuda":
