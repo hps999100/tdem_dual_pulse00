@@ -87,6 +87,12 @@ CFG = {
     "save_on_cpu": False,            # FF-Activations in CPU-RAM: spart VRAM, ~2x Zeit (PCIe)
     # Fokus-Fenster fuer Reg-Gewichtung + Auswertung (grau in Plots)
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
+    # Default-Eingabe fuer Start OHNE CLI-Argumente (z. B. Spyder %runfile):
+    # hier eintragen, was invertiert werden soll; CLI-Argumente gewinnen.
+    "stations": None,            # Stations-Datei/Verzeichnis (Feld)
+    "ffnn_json": None,           # oder: ffnn_results.json eines FFNN-Laufs
+    "out": os.path.join("tdem_results", "gpu_inv"),
+    "radius": 50.0, "current": 5.0,   # nur fuer --stations ohne Geometrie-Spalten
 }
 
 _UNIT_FACTOR = {"t/s": 1.0, "nt/s": 1e9, "pt/s": 1e12, "mt/s": 1e3,
@@ -175,9 +181,9 @@ def main():
     ap.add_argument("--ffnn-json", default=None,
                     help="ffnn_results.json: FFNN-Benchmark-Kurven als Stationen uebernehmen "
                          "(inkl. true_model -> Faktor-Vergleich vs GPU-Inv)")
-    ap.add_argument("--radius", type=float, default=50.0, help="Loop-Radius (m), falls nicht je Station")
-    ap.add_argument("--current", type=float, default=5.0, help="Sendestrom (A), falls nicht je Station")
-    ap.add_argument("--out", default=os.path.join("tdem_results", "gpu_inv"))
+    ap.add_argument("--radius", type=float, default=None, help="Loop-Radius (m); Default aus CFG")
+    ap.add_argument("--current", type=float, default=None, help="Sendestrom (A); Default aus CFG")
+    ap.add_argument("--out", default=None, help="Ausgabepraefix; Default aus CFG")
     ap.add_argument("--n-stacks", type=float, default=None)
     ap.add_argument("--n-iter", type=int, default=None)
     ap.add_argument("--n-starts", type=int, default=None)
@@ -191,6 +197,12 @@ def main():
     args = ap.parse_args()
 
     cfg = dict(CFG)
+    # CLI hat Vorrang, sonst Default aus dem Settings-Block (CFG) oben
+    if args.radius is None: args.radius = cfg.get("radius", 50.0)
+    if args.current is None: args.current = cfg.get("current", 5.0)
+    if args.out is None: args.out = cfg.get("out", os.path.join("tdem_results", "gpu_inv"))
+    if args.stations is None: args.stations = cfg.get("stations")
+    if args.ffnn_json is None: args.ffnn_json = cfg.get("ffnn_json")
     for k, v in (("n_stacks", args.n_stacks), ("n_iter", args.n_iter),
                  ("n_starts", args.n_starts), ("reg_type", args.reg_type),
                  ("reg_alpha_x", args.reg_alpha_x), ("ff_dtype", args.ff_dtype),
