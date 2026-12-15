@@ -33,6 +33,8 @@ Aufruf:  python main_gpu_inv_00.py --stations daten/stationen.csv --out tdem_res
               # neu erstellt), feste Geometrie --radius/--current (Default 50 m / 5 A)
          python main_gpu_inv_00.py --synth 20 --radius 10:100 --current 1:20 ...
               # zusaetzlich mit Geometrie-Band (log-uniform je Probe wie im FFNN-Training)
+# Ohne CLI-Args (Spyder %runfile): CFG-Synth-Default synth_n=20 bei 50 m/5 A,
+# out automatisch tdem_results/gpu_inv_synth20_r50_i5.* - nichts weiter einzutragen.
 """
 import argparse
 import json
@@ -96,14 +98,18 @@ CFG = {
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
     # Default-Eingabe fuer Start OHNE CLI-Argumente (z. B. Spyder %runfile):
     # hier eintragen, was invertiert werden soll; CLI-Argumente gewinnen.
-    "stations": None,            # Stations-Datei/Verzeichnis (Feld)
+    "stations": None,            # Stations-Datei/Verzeichnis (Feld); wenn gesetzt, schaltet
+                                 # es synth_n ab (explizite Quelle gewinnt ueber Synth-Default)
     "ffnn_json": None,           # oder: ffnn_results.json eines FFNN-Laufs
-    "out": os.path.join("tdem_results", "gpu_inv"),
+    "out": None,                 # None = automatisch aus dem Modus abgeleitet:
+                                 #   gpu_inv_synth<N>_r.._i.. | gpu_inv_train<N> |
+                                 #   gpu_inv_ffnnjson | gpu_inv_stations   (in tdem_results/)
     "radius": 50.0, "current": 5.0,   # Skalar (fix, z. B. 50.0) ODER [min, max] als Bereich
                                      # (log-uniform je Probe wie im FFNN-Training);
                                      # --stations braucht Skalar (feste Geometrie je Datei)
-    "synth_n": 0,                    # >0: N synthetische Stationen bei fester Geometrie (radius/current)
-                                     #     erzeugen/laden (Cache wie im FFNN) und invertieren
+    "synth_n": 20,                   # Default-Modus: N synthetische Stationen WIE IM FFNN bauen
+                                     # (Cache laden wenn vorhanden, sonst via SimPEG) + invertieren
+                                     # + plotten; 0 = aus, dann stations/ffnn_json/training_json setzen
     "training_json": None,           # oder: Trainings-Cache (training_data_n...json) - erste
                                      #     n_max Proben als Stationen (inkl. true_model)
     "n_max": 200,                    # wie viele Proben aus --training-json uebernommen werden
@@ -256,7 +262,7 @@ def main():
     if args.current is None: args.current = cfg.get("current", 5.0)
     radius_g = _geo_val(args.radius)       # float (fix) oder (min, max)
     current_g = _geo_val(args.current)
-    if args.out is None: args.out = cfg.get("out", os.path.join("tdem_results", "gpu_inv"))
+    if args.out is None: args.out = cfg.get("out")   # None = automatisch weiter unten
     if args.stations is None: args.stations = cfg.get("stations")
     if args.ffnn_json is None: args.ffnn_json = cfg.get("ffnn_json")
     if args.synth is None: args.synth = int(cfg.get("synth_n", 0) or 0)
@@ -269,6 +275,26 @@ def main():
                  ("save_on_cpu", args.save_on_cpu)):
         if v is not None:
             cfg[k] = v
+
+    # Modus: eine explizite Stations-Quelle (stations/training_json/ffnn_json)
+    # schaltet den Synth-Default (synth_n) ab; sonst laeuft --synth.
+    if args.stations or args.training_json or args.ffnn_json:
+        args.synth = 0
+    # out automatisch aus dem Modus, wenn weder CLI noch CFG etwas vorgeben
+    if not args.out:
+        if args.synth:
+            base = (f"gpu_inv_synth{int(args.synth)}"
+                    f"_r{_geo_tag(radius_g)}_i{_geo_tag(current_g)}")
+        elif args.training_json:
+            base = f"gpu_inv_train{int(args.n_max)}"
+        elif args.ffnn_json:
+            base = "gpu_inv_ffnnjson"
+        elif args.stations:
+            base = "gpu_inv_stations"
+        else:
+            base = "gpu_inv"
+        args.out = os.path.join("tdem_results", base)
+        print(f"out automatisch gesetzt: {args.out}")
 
     m.apply_deterministic(cfg)
     device = "cuda" if torch.cuda.is_available() else "cpu"
