@@ -9,7 +9,9 @@ Normalerweise KEIN warm start (m0_warm=None): klassische Inversion, nur GPU-
 beschleunigt. Optional (--nn-warmstart / CFG nn_warmstart=True): best-of-N
 one-pass-NN als Warmstart - NN wird aus vorhandenem Checkpoint geladen
 (--nn-ckpt <Laufordner>) oder kurz auf dem Synth-Cache trainiert; Datei bleibt
-sonst NN-frei.
+sonst NN-frei. Bei Warmstart wird im selben Lauf auch der kalte Vergleich
+gerechnet (nn_do_cold_compare) und geplottet: schwarz = wahr, blau = GPU kalt,
+rot = GPU warm, gruen gestrichelt = NN one-pass.
 
 Stationen werden nach Geometrie (R, I) gruppiert (C haengt von R/I ab);
 innerhalb einer Gruppe in Chunks (CFG["chunk_stations"]) gegen VRAM-Limit.
@@ -131,6 +133,8 @@ CFG = {
     "nn_bestof_n": 10,               # MC-Dropout-Kandidaten je Station (Physik-Score via FF)
     "nn_hybrid_iter": 60,            # Iterationen der warmen GPU-Inv (statt n_iter)
     "nn_warm_jitter": 0.3,            # Jitter (dex) der warmen Starts
+    "nn_do_cold_compare": True,       # bei Warmstart zusaetzlich kalten Lauf rechnen
+                                     # -> Plots zeigen wahr/kalt/warm/NN in einem Bild
     "frac_realistic_train": 0.60, "frac_anomaly_train": 0.05,
     "frac_jumpy_train": 0.10,        # Modell-Mix wie im FFNN-Training
 }
@@ -587,48 +591,65 @@ def main():
                   f"{cfg['n_starts']} Starts (1 GPU-Batch, n_iter={n_iter_use}"
                   + (", WARMSTART best-of-N" if m0_warm is not None else ", kalt")
                   + ")...")
-            res = ff.invert_ffnn_multi(
-                C, datas_c, times, r, i, device,
+            common = dict(
                 dead_time=te, n_stacks=cfg["n_stacks"],
                 noise_floor_k=cfg["noise_floor_k"],
                 sigma_bounds=tuple(cfg["sigma_range"]),
-                n_starts=cfg["n_starts"], n_iter=n_iter_use,
+                n_starts=cfg["n_starts"],
                 lr=cfg["inv_lr"], reg_alpha_x=cfg["reg_alpha_x"],
                 reg_alpha_s=cfg["reg_alpha_s"], w_clip=cfg["w_clip"],
-                m0_warm=m0_warm,                  # None = rein klassisch (kalt)
-                seed=cfg["seed"] + c0,
                 early_stop_patience=cfg["early_stop_patience"],
                 early_stop_tol=cfg["early_stop_tol"],
                 chan_weight=cfg["chan_weight"],
                 optimizer=cfg["optimizer"], beta0=cfg["beta0"],
                 beta_cooling=cfg["beta_cooling"], beta_min=cfg["beta_min"],
-                reg_type=cfg["reg_type"], warm_frac=warm_frac,
-                warm_jitter=float(cfg.get("nn_warm_jitter", 0.3)),  # kalt: warm_frac=0
+                reg_type=cfg["reg_type"],
+                warm_jitter=float(cfg.get("nn_warm_jitter", 0.3)),
                 focus_top_m=cfg["focus_top_m"],
                 focus_bottom_m=cfg["focus_bottom_m"],
                 focus_w_out=cfg["focus_w_out"],
                 grad_checkpoint=cfg["grad_checkpoint"],
                 save_on_cpu=cfg["save_on_cpu"])
+            res = ff.invert_ffnn_multi(
+                C, datas_c, times, r, i, device,
+                n_iter=n_iter_use, m0_warm=m0_warm, warm_frac=warm_frac,
+                seed=cfg["seed"] + c0, **common)
+            # kalter Vergleich im selben Lauf (nur bei Warmstart + Flag)
+            res_cold = None
+            if m0_warm is not None and bool(cfg.get("nn_do_cold_compare", True)):
+                print(f"    + kalter Vergleich: {len(idc)} Stationen x "
+                      f"{cfg['n_starts']} Starts (n_iter={cfg['n_iter']}) ...")
+                res_cold = ff.invert_ffnn_multi(
+                    C, datas_c, times, r, i, device,
+                    n_iter=cfg["n_iter"], m0_warm=None, warm_frac=0.0,
+                    seed=cfg["seed"] + c0 + 5000, **common)
             for kc, (j, rj) in enumerate(zip(idc, res)):
                 fac = fac_f = None
                 fac_nn = None
-                if m0_warm is not None and true_models is not None \
-                        and true_models[j] is not None:
-                    # Faktor des NN-Warmstarts (best-of-N) vs wahres Modell
-                    fac_nn = float(10 ** np.median(np.abs(
-                        np.log10(m0_warm[kc]) - np.log10(true_models[j]))))
+                fac_c = fac_cf = None
                 if true_models is not None and true_models[j] is not None:
                     tm = true_models[j]
-                    fac = float(10 ** np.median(np.abs(
-                        np.log10(rj["sigma_best"]) - np.log10(tm))))
                     zb_ = np.concatenate(([0.0], np.cumsum(thicknesses)))
                     zc_ = np.append(0.5 * (zb_[:-1] + zb_[1:]),
-                                   zb_[-1] + thicknesses[-1])
+                                    zb_[-1] + thicknesses[-1])
                     fm_ = (zc_ > cfg["focus_top_m"]) & (zc_ < cfg["focus_bottom_m"])
-                    if fm_.any():
-                        fac_f = float(10 ** np.median(np.abs(
-                            np.log10(rj["sigma_best"][fm_])
-                            - np.log10(tm[fm_]))))
+
+                    def _fac(sb):   # Faktor gesamt + Fokus vs wahres Modell
+                        f = float(10 ** np.median(np.abs(
+                            np.log10(sb) - np.log10(tm))))
+                        ffo = None
+                        if fm_.any():
+                            ffo = float(10 ** np.median(np.abs(
+                                np.log10(sb[fm_]) - np.log10(tm[fm_]))))
+                        return f, ffo
+
+                    fac, fac_f = _fac(rj["sigma_best"])              # warm/primaer
+                    if res_cold is not None:
+                        fac_c, fac_cf = _fac(res_cold[kc]["sigma_best"])  # kalt
+                    if m0_warm is not None:
+                        # Faktor des NN-Warmstarts (best-of-N) vs wahres Modell
+                        fac_nn = float(10 ** np.median(np.abs(
+                            np.log10(m0_warm[kc]) - np.log10(tm))))
                 with torch.no_grad():
                     dpred = ff.ff_forward_torch(
                         torch.as_tensor(
@@ -650,8 +671,11 @@ def main():
                                    if true_models is not None
                                    and true_models[j] is not None else None),
                     "nn_model": (m0_warm[kc].tolist() if m0_warm is not None else None),
+                    "sigma_cold": (res_cold[kc]["sigma_best"].tolist()
+                                  if res_cold is not None else None),
                     "factor": fac, "factor_focus": fac_f,
                     "nn_factor": fac_nn,
+                    "factor_cold": fac_c, "factor_cold_focus": fac_cf,
                 })
         print(f"  Geometrie fertig ({time.time() - t0:.1f} s kum.)")
 
@@ -669,6 +693,10 @@ def main():
     if any(r.get("nn_model") is not None for r in results):
         kw["nn_models"] = np.array(
             [r["nn_model"] if r.get("nn_model") is not None
+             else [float("nan")] * n_layer for r in results])
+    if any(r.get("sigma_cold") is not None for r in results):
+        kw["models_cold"] = np.array(
+            [r["sigma_cold"] if r.get("sigma_cold") is not None
              else [float("nan")] * n_layer for r in results])
     np.savez_compressed(
         out_npz,
@@ -688,10 +716,19 @@ def main():
         facs = [r["factor"] for r in results if r.get("factor") is not None]
         facs_f = [r["factor_focus"] for r in results
                   if r.get("factor_focus") is not None]
-        print(f"GPU-Inv vs true_model: Median Faktor gesamt = "
+        warm = any(r.get("factor_cold") is not None for r in results)
+        print(f"GPU-Inv {'WARM' if warm else ''} vs true_model: Median Faktor gesamt = "
               f"{np.median(facs):.2f} | Fokus "
               f"{cfg['focus_top_m']:.0f}-{cfg['focus_bottom_m']:.0f} m = "
               f"{np.median(facs_f):.2f}  ({len(facs)} Stationen)")
+        cold_f = [r["factor_cold"] for r in results if r.get("factor_cold") is not None]
+        cold_ff = [r["factor_cold_focus"] for r in results
+                   if r.get("factor_cold_focus") is not None]
+        if cold_f:
+            print(f"GPU-Inv KALT vs true_model: Median Faktor gesamt = "
+                  f"{np.median(cold_f):.2f} | Fokus "
+                  f"{cfg['focus_top_m']:.0f}-{cfg['focus_bottom_m']:.0f} m = "
+                  f"{np.median(cold_ff):.2f}  ({len(cold_f)} Stationen)")
         nnf = [r["nn_factor"] for r in results if r.get("nn_factor") is not None]
         if nnf:
             print(f"NN one-pass (best-of-{cfg.get('nn_bestof_n', 10)}) vs true_model: "
@@ -711,7 +748,13 @@ def main():
         # z ist bereits negativ (0 oben, Tiefe nach unten) -> direkt plotten, NICHT -z
         ax.fill_betweenx(z, p16p, p84p, color="tab:red", alpha=0.25,
                         label="p16-p84")
-        ax.plot(s, z, "r-", lw=1.8, label="GPU-Inv (best of starts)")
+        if r.get("sigma_cold") is not None:
+            zc2, sc2 = m._model_to_depth_profile(np.array(r["sigma_cold"]),
+                                                thicknesses)
+            ax.plot(sc2, zc2, "b:", lw=1.5, label="GPU-Inv KALT")
+        lbl = "GPU-Inv warm" if r.get("sigma_cold") is not None \
+            else "GPU-Inv (best of starts)"
+        ax.plot(s, z, "r-", lw=1.8, label=lbl)
         if r.get("nn_model") is not None:
             zn, sn = m._model_to_depth_profile(np.array(r["nn_model"]),
                                                thicknesses)
@@ -793,26 +836,39 @@ def main():
     zedges = -np.concatenate((zb, [zb[-1] + 50.0]))     # n_layer+1 Kanten, 0 oben, negativ unten
     sig_inv = np.log10(np.clip(np.array([r["sigma_best"] for r in results])[idx_sec],
                                *cfg["sigma_range"]))
+    lo = float(np.log10(cfg["sigma_range"][0]))
+    hi = float(np.log10(cfg["sigma_range"][1]))
+    clab = "log10 sigma (S/m)"
     has_true = true_models is not None and any(tm is not None for tm in true_models)
-    panels = [("GPU-Inversion (best)", sig_inv, "viridis",
-               float(np.log10(cfg["sigma_range"][0])), float(np.log10(cfg["sigma_range"][1])),
-               "log10 sigma (S/m)")]
-    if any(r.get("nn_model") is not None for r in results):
+    has_cold = any(r.get("sigma_cold") is not None for r in results)
+    has_nn = any(r.get("nn_model") is not None for r in results)
+    panels = []
+    if has_cold:
+        cold_arr = np.array([np.asarray(r["sigma_cold"], dtype=np.float64)
+                            if r.get("sigma_cold") is not None
+                            else np.full(n_layer, np.nan)
+                            for r in results])[idx_sec]
+        panels.append(("GPU-Inv KALT",
+                       np.log10(np.clip(cold_arr, *cfg["sigma_range"])),
+                       "viridis", lo, hi, clab))
+    panels.append(("GPU-Inv warm" if has_cold else "GPU-Inversion (best)",
+                   sig_inv, "viridis", lo, hi, clab))
+    if has_nn:
         nn_arr = np.array([np.asarray(r["nn_model"], dtype=np.float64)
                            if r.get("nn_model") is not None
                            else np.full(n_layer, np.nan) for r in results])[idx_sec]
-        sig_nn = np.log10(np.clip(nn_arr, *cfg["sigma_range"]))
-        panels.insert(1, ("NN one-pass (best-of-N)", sig_nn, "viridis",
-                          panels[0][3], panels[0][4], "log10 sigma (S/m)"))
+        panels.append(("NN one-pass (best-of-N)",
+                       np.log10(np.clip(nn_arr, *cfg["sigma_range"])),
+                       "viridis", lo, hi, clab))
     if has_true:
         tm_arr = np.array([np.asarray(tm, dtype=np.float64) if tm is not None
                            else np.full(n_layer, np.nan) for tm in true_models])[idx_sec]
         sig_true = np.log10(np.clip(tm_arr, *cfg["sigma_range"]))
-        panels.append(("wahres Modell", sig_true, "viridis",
-                       panels[0][3], panels[0][4], "log10 sigma (S/m)"))
-        panels.append(("|Fehler|", np.abs(sig_inv - sig_true), "magma", 0.0, 2.0,
+        panels.append(("wahres Modell", sig_true, "viridis", lo, hi, clab))
+        panels.append(("|Fehler| warm vs wahr" if has_cold else "|Fehler|",
+                       np.abs(sig_inv - sig_true), "magma", 0.0, 2.0,
                        "|Delta log10 sigma| (dex)"))
-    fig, axes = plt.subplots(1, len(panels), figsize=(5.5 * len(panels), 5.0),
+    fig, axes = plt.subplots(1, len(panels), figsize=(4.5 * len(panels), 5.0),
                              squeeze=False)
     for ax, (title, S, cmap, lo, hi, clab) in zip(axes[0], panels):
         pc = ax.pcolormesh(np.arange(n_sec + 1) - 0.5, zedges, S.T, cmap=cmap,
