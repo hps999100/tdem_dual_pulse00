@@ -103,6 +103,8 @@ CFG = {
     "save_on_cpu": False,            # FF-Activations in CPU-RAM: spart VRAM, ~2x Zeit (PCIe)
     # Fokus-Fenster fuer Reg-Gewichtung + Auswertung (grau in Plots)
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
+    "profile_log_depth": True,       # zusaetzlich zum linearen Profil-Grid auch
+                                     # log-Tiefen-Variante (<out>_profile_logdepth.*)
     # Default-Eingabe fuer Start OHNE CLI-Argumente (z. B. Spyder %runfile):
     # hier eintragen, was invertiert werden soll; CLI-Argumente gewinnen.
     "stations": None,            # Stations-Datei/Verzeichnis (Feld); wenn gesetzt, schaltet
@@ -740,39 +742,50 @@ def main():
     ftop, fbot = cfg["focus_top_m"], cfg["focus_bottom_m"]
     zb = np.concatenate(([0.0], np.cumsum(thicknesses)))
 
-    def _prof(ax, r):
+    def _prof(ax, r, log_depth=False):
         z, s = m._model_to_depth_profile(np.array(r["sigma_best"]), thicknesses)
         # p16/p84 sind pro Schicht (n_layer) -> auf das Stufenprofil (2*n_layer) mappen
         _, p16p = m._model_to_depth_profile(np.array(r["p16"]), thicknesses)
         _, p84p = m._model_to_depth_profile(np.array(r["p84"]), thicknesses)
-        # z ist bereits negativ (0 oben, Tiefe nach unten) -> direkt plotten, NICHT -z
-        ax.fill_betweenx(z, p16p, p84p, color="tab:red", alpha=0.25,
+        # z ist negativ (0 oben, Tiefe nach unten); log-Variante braucht positive Tiefe
+        y = -z if log_depth else z
+        ax.fill_betweenx(y, p16p, p84p, color="tab:red", alpha=0.25,
                         label="p16-p84")
         if r.get("sigma_cold") is not None:
             zc2, sc2 = m._model_to_depth_profile(np.array(r["sigma_cold"]),
                                                 thicknesses)
-            ax.plot(sc2, zc2, "b:", lw=1.5, label="GPU-Inv KALT")
+            ax.plot(sc2, -zc2 if log_depth else zc2, "b:", lw=1.5,
+                    label="GPU-Inv KALT")
         lbl = "GPU-Inv warm" if r.get("sigma_cold") is not None \
             else "GPU-Inv (best of starts)"
-        ax.plot(s, z, "r-", lw=1.8, label=lbl)
+        ax.plot(s, y, "r-", lw=1.8, label=lbl)
         if r.get("nn_model") is not None:
             zn, sn = m._model_to_depth_profile(np.array(r["nn_model"]),
                                                thicknesses)
-            ax.plot(sn, zn, "g--", lw=1.4, label="NN one-pass (best-of-N)")
+            ax.plot(sn, -zn if log_depth else zn, "g--", lw=1.4,
+                    label="NN one-pass (best-of-N)")
         if r.get("true_model") is not None:
             zt, st = m._model_to_depth_profile(np.array(r["true_model"]),
                                                thicknesses)
-            ax.plot(st, zt, "k-", lw=1.2, label="wahres Modell")
-        if fbot < 1e8:
-            zbot = -(zb[-1] + 50.0)
-            ax.axhspan(-ftop, 0.0, color="grey", alpha=0.15)
-            ax.axhspan(-fbot, zbot, color="grey", alpha=0.15)
+            ax.plot(st, -zt if log_depth else zt, "k-", lw=1.2,
+                    label="wahres Modell")
+        zbot = -(zb[-1] + 50.0)             # unterste Kante (negativ), immer definieren
+        if log_depth:
+            ax.set_yscale("log")
+            ax.set_ylim(-zbot * 1.03, 0.5)     # 0.5 m oben -> ~313 m unten (invertiert)
+            if fbot < 1e8:
+                ax.axhspan(0.5, ftop, color="grey", alpha=0.15)
+                ax.axhspan(fbot, -zbot, color="grey", alpha=0.15)
+        else:
+            if fbot < 1e8:
+                ax.axhspan(-ftop, 0.0, color="grey", alpha=0.15)
+                ax.axhspan(-fbot, zbot, color="grey", alpha=0.15)
+            ax.set_ylim(zbot * 1.03, 5.0)
         ax.set_xscale("log")
         # gleiche sigma-Achse in ALLEN Panels (Vergleichbarkeit): volle Range
         ax.set_xlim(float(cfg["sigma_range"][0]), float(cfg["sigma_range"][1]))
-        ax.set_ylim(zbot * 1.03, 5.0)
         ax.set_xlabel("sigma (S/m)")
-        ax.set_ylabel("Tiefe (m)")
+        ax.set_ylabel("Tiefe (m)" + (" [log]" if log_depth else ""))
         ax.set_title(f"{r['name']} (R={r['radius_m']:g} m, I={r['current_A']:g} A, "
                      f"{r['n_usable_channels']}/{cfg['n_times']} Kan.)", fontsize=8)
         ax.grid(True, alpha=0.3)
@@ -780,22 +793,28 @@ def main():
     n_show = min(12, len(results))
     ncols = 4
     nrows = int(np.ceil(n_show / ncols))
-    fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3.2 * nrows),
-                             squeeze=False)
-    for k in range(nrows * ncols):
-        ax = axes[k // ncols][k % ncols]
-        if k < n_show:
-            _prof(ax, results[k])
-        else:
-            ax.axis("off")
-    handles, labels = axes[0][0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="lower right")
-    fig.suptitle(f"GPU-Inversion (rein SimPEG-FF, L{cfg['reg_type']}, "
-                 f"alpha_x={cfg['reg_alpha_x']:g}) - {len(results)} Stationen, "
-                 f"{cfg['n_starts']} Starts, {cfg['n_iter']} Iterationen")
-    fig.tight_layout()
-    fig.savefig(args.out + "_profile.png", dpi=200)
-    fig.savefig(args.out + "_profile.pdf")
+    # Varianten: linear + optional log-Tiefe (wie im FFNN: _models + _models_logdepth)
+    variants = [(False, "")]
+    if cfg.get("profile_log_depth", True):
+        variants.append((True, "_logdepth"))
+    for log_depth, suffix in variants:
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3.2 * nrows),
+                                 squeeze=False)
+        for k in range(nrows * ncols):
+            ax = axes[k // ncols][k % ncols]
+            if k < n_show:
+                _prof(ax, results[k], log_depth=log_depth)
+            else:
+                ax.axis("off")
+        handles, labels = axes[0][0].get_legend_handles_labels()
+        fig.legend(handles, labels, loc="lower right")
+        fig.suptitle(f"GPU-Inversion (rein SimPEG-FF, L{cfg['reg_type']}, "
+                     f"alpha_x={cfg['reg_alpha_x']:g}) - {len(results)} Stationen, "
+                     f"{cfg['n_starts']} Starts, {cfg['n_iter']} Iterationen"
+                     + (" [Tiefe log]" if log_depth else ""))
+        fig.tight_layout()
+        fig.savefig(args.out + f"_profile{suffix}.png", dpi=200)
+        fig.savefig(args.out + f"_profile{suffix}.pdf")
 
     # Datenfit: beobachtetes dB/dt vs FF(invertiertes Modell), erste 6 Stationen
     n_fit = min(6, len(results))
@@ -891,7 +910,7 @@ def main():
     fig.tight_layout()
     fig.savefig(args.out + "_section.png", dpi=200)
     fig.savefig(args.out + "_section.pdf")
-    print(f"Plots: {args.out}_profile/_fit/_section .png/.pdf")
+    print(f"Plots: {args.out}_profile[_logdepth]/_fit/_section .png/.pdf")
 
     if "inline" in matplotlib.get_backend().lower() or "ipykernel" in matplotlib.get_backend().lower() \
             or sys.flags.interactive:
