@@ -578,13 +578,12 @@ def main():
               f"  Chunk-Groesse: {chunk} Stationen (CPU)")
         for c0 in range(0, len(idxs), chunk):
             idc = idxs[c0:c0 + chunk]
-            datas_c = datas[idc]
             m0_warm, warm_frac, n_iter_use = None, 0.0, cfg["n_iter"]
             if inv_model is not None:
                 # best-of-N one-pass je Station (ein NN-Batch + ein FF-Score-Batch),
                 # dann GPU-Inv warm: alle Starts = best-of-N + Jitter
                 r_warm = ff.invert_direct_bestof_multi(
-                    C, inv_model, inv_norm, datas_c, times, r, i, device,
+                    C, inv_model, inv_norm, datas_gpu[idc], times, r, i, device,  # GPU-Slice
                     dead_time=te, n_stacks=cfg["n_stacks"],
                     noise_floor_k=cfg["noise_floor_k"],
                     sigma_bounds=tuple(cfg["sigma_range"]),

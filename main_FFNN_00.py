@@ -571,7 +571,9 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
     # Loss-Historie + Early-Stop laufen komplett auf der GPU - KEIN loss.item()
     # pro Iteration (das waere D2H-Copy + Sync jeden Schritt). Host-Sync nur alle
     # sync_every Iterationen bzw. an den Print-Punkten (s. u.).
-    sync_every = 10
+    # Sync nur noch zur Stop-Pruefung (alle patience Iter) + Print-Punkten (50);
+    # Stop-Flag selbst wird pro Iter auf der GPU gerechnet (s. noimp_t/best_t)
+    sync_every = max(1, int(early_stop_patience))
     hist_t = torch.empty(int(n_iter), dtype=rdt, device=device)
     best_t = torch.full((), float("inf"), dtype=rdt, device=device)
     noimp_t = torch.zeros((), dtype=torch.long, device=device)
@@ -671,30 +673,68 @@ def invert_direct_bestof_multi(C, inv_model, inv_norm, datas, times,
     Kandidaten, misfit_per_cand, best_idx, n_usable_channels, runtime_s.
     """
     times = np.asarray(times, dtype=np.float64)
-    datas = np.atleast_2d(np.asarray(datas, dtype=np.float64))
-    M = datas.shape[0]
     n_times = len(times)
     nd = m.compute_noise_dt(times, n_stacks=n_stacks)
-    nd_M = np.broadcast_to(nd[None, :], datas.shape)
-    x_raw, mask = m._build_inv_features(
-        datas, times, radii=np.full(M, float(radius)),
-        currents=np.full(M, float(current)), noise_dt=nd_M,
-        noise_floor_k=noise_floor_k, dead_time=dead_time, return_mask=True)
-    if str(chan_weight).lower() == "equal":
-        w = np.where(mask, 1.0, 0.0)
-    else:
-        snr2 = (np.abs(datas) / np.maximum(nd_M, 1e-300)) ** 2
-        w = np.where(mask, np.minimum(snr2, w_clip), 0.0)
-        for i in range(M):
-            mi_ = mask[i]
-            if w[i][mi_].size and w[i][mi_].mean() > 0:
-                w[i] = w[i] / w[i][mi_].mean()
-    x = (x_raw - inv_norm["mu_x"]) / inv_norm["std_x"]
-    x[:, :n_times][~mask] = 0.0
     rdt = torch.float64 if C["C0s"].dtype == torch.complex128 else torch.float32
-    w_t = torch.as_tensor(w, dtype=rdt, device=device)
-    dobs_t = torch.as_tensor(np.log10(np.abs(datas) + 1e-300),
-                             dtype=rdt, device=device)
+    x_gpu = None
+    if torch.is_tensor(datas):
+        # datas liegt SCHON auf der GPU (gpu_inv laedt einmalig hoch): Features,
+        # Maske und Gewichte komplett auf der GPU - kein H2D/D2H pro Chunk.
+        # Feature-Layout identisch zu _build_inv_features:
+        # [log10|dB/dt| (n_times) | log10 t (n_times) | log10 R | log10 I]
+        d_raw = datas.detach().to(device=device, dtype=torch.float64)
+        M = int(d_raw.shape[0])
+        tt = torch.as_tensor(times, dtype=torch.float64, device=device)
+        nd_t = torch.as_tensor(nd, dtype=torch.float64, device=device)
+        mask_t = (tt >= dead_time)[None, :] & (
+            d_raw.abs() >= noise_floor_k * nd_t[None, :])
+        mask = mask_t.cpu().numpy()          # nur fuer n_usable_channels (klein)
+        x_raw = torch.cat([
+            torch.log10(d_raw.abs() + 1e-30),
+            torch.log10(tt)[None, :].expand(M, -1),
+            torch.full((M, 1), np.log10(float(radius)), dtype=torch.float64,
+                       device=device),
+            torch.full((M, 1), np.log10(float(current)), dtype=torch.float64,
+                       device=device),
+        ], dim=1)
+        mu_x = torch.as_tensor(inv_norm["mu_x"], dtype=torch.float64, device=device)
+        std_x = torch.as_tensor(inv_norm["std_x"], dtype=torch.float64, device=device)
+        x = (x_raw - mu_x) / std_x
+        x[:, :n_times].masked_fill_(~mask_t, 0.0)   # wie numpy: x[:, :n_times][~mask]=0
+        if str(chan_weight).lower() == "equal":
+            w_t = mask_t.to(rdt)
+        else:
+            snr2 = (d_raw.abs() / torch.clamp(nd_t[None, :], min=1e-300)) ** 2
+            w = torch.where(mask_t, torch.clamp(snr2, max=float(w_clip)),
+                            torch.zeros_like(snr2))
+            n_use = mask_t.sum(dim=1).clamp_min(1.0)
+            w_mean = (w * mask_t).sum(dim=1) / n_use
+            w_t = torch.where(mask_t, w / w_mean[:, None].clamp_min(1e-30),
+                              torch.zeros_like(w)).to(rdt)
+        dobs_t = torch.log10(d_raw.abs() + 1e-300).to(rdt)
+        x_gpu = x.to(rdt)
+    else:
+        datas = np.atleast_2d(np.asarray(datas, dtype=np.float64))
+        M = datas.shape[0]
+        nd_M = np.broadcast_to(nd[None, :], datas.shape)
+        x_raw, mask = m._build_inv_features(
+            datas, times, radii=np.full(M, float(radius)),
+            currents=np.full(M, float(current)), noise_dt=nd_M,
+            noise_floor_k=noise_floor_k, dead_time=dead_time, return_mask=True)
+        if str(chan_weight).lower() == "equal":
+            w = np.where(mask, 1.0, 0.0)
+        else:
+            snr2 = (np.abs(datas) / np.maximum(nd_M, 1e-300)) ** 2
+            w = np.where(mask, np.minimum(snr2, w_clip), 0.0)
+            for i in range(M):
+                mi_ = mask[i]
+                if w[i][mi_].size and w[i][mi_].mean() > 0:
+                    w[i] = w[i] / w[i][mi_].mean()
+        x = (x_raw - inv_norm["mu_x"]) / inv_norm["std_x"]
+        x[:, :n_times][~mask] = 0.0
+        w_t = torch.as_tensor(w, dtype=rdt, device=device)
+        dobs_t = torch.as_tensor(np.log10(np.abs(datas) + 1e-300),
+                                 dtype=rdt, device=device)
     torch.manual_seed(int(seed))          # reproduzierbar
     inv_model.eval()
     for _mod in inv_model.modules():
@@ -702,24 +742,47 @@ def invert_direct_bestof_multi(C, inv_model, inv_norm, datas, times,
             _mod.train()                 # nur Dropout stochastisch, BN bleibt eval
     t0 = time.time()
     with torch.no_grad():
-        xb = torch.as_tensor(x, dtype=rdt, device=device).repeat_interleave(
-            int(n_bestof), dim=0)
-        y = inv_model(xb)             # (M*n_bestof, n_layer) normiert (fp32, kein autocast noetig)
+        if x_gpu is not None:
+            xb = x_gpu.repeat_interleave(int(n_bestof), dim=0)   # schon auf GPU
+        else:
+            xb = torch.as_tensor(x, dtype=rdt, device=device).repeat_interleave(
+                int(n_bestof), dim=0)
+        y = inv_model(xb)             # (M*n_bestof, n_layer) normiert
     inv_model.eval()
-    log_cand = y.cpu().numpy() * inv_norm["std_y"] + inv_norm["mu_y"]
     lo, hi = np.log10(sigma_bounds[0]), np.log10(sigma_bounds[1])
-    log_cand = np.clip(log_cand, lo, hi).reshape(M, int(n_bestof), -1)
-    # Physik-Score: ein FF-Batch ueber alle Kandidaten
+    n_b = int(n_bestof)
+    # Physik-Score: ein FF-Batch ueber alle Kandidaten - bei GPU-datas komplett
+    # auf der GPU, erst am Ende EINE D2H-Kopie (log_cand + misfit)
     with torch.no_grad():
-        dpred = ff_forward_torch(
-            torch.as_tensor(log_cand.reshape(-1, log_cand.shape[-1]),
-                            dtype=rdt, device=device) * LN10, C)
-        res = torch.log10(dpred.abs() + 1e-30) - dobs_t.repeat_interleave(
-            int(n_bestof), dim=0)
-        w_rep = w_t.repeat_interleave(int(n_bestof), dim=0)
-        misfit = ((w_rep * res ** 2).sum(dim=1)
-                  / w_rep.sum(dim=1).clamp_min(1e-30)).cpu().numpy().reshape(
-                      M, int(n_bestof))
+        if x_gpu is not None:
+            std_y = torch.as_tensor(inv_norm["std_y"], dtype=torch.float64,
+                                    device=device)
+            mu_y = torch.as_tensor(inv_norm["mu_y"], dtype=torch.float64,
+                                   device=device)
+            log_cand_t = torch.clamp(y.double() * std_y + mu_y,
+                                     min=float(lo), max=float(hi))
+            log_cand_t = log_cand_t.reshape(M, n_b, -1)
+            dpred = ff_forward_torch(
+                log_cand_t.reshape(-1, log_cand_t.shape[-1]).to(rdt) * LN10, C)
+            res = torch.log10(dpred.abs() + 1e-30) - dobs_t.repeat_interleave(
+                n_b, dim=0)
+            w_rep = w_t.repeat_interleave(n_b, dim=0)
+            misfit_t = ((w_rep * res ** 2).sum(dim=1)
+                        / w_rep.sum(dim=1).clamp_min(1e-30)).reshape(M, n_b)
+            log_cand = log_cand_t.cpu().numpy()     # eine D2H am Ende
+            misfit = misfit_t.cpu().numpy()
+        else:
+            log_cand = y.cpu().numpy() * inv_norm["std_y"] + inv_norm["mu_y"]
+            log_cand = np.clip(log_cand, lo, hi).reshape(M, n_b, -1)
+            dpred = ff_forward_torch(
+                torch.as_tensor(log_cand.reshape(-1, log_cand.shape[-1]),
+                                dtype=rdt, device=device) * LN10, C)
+            res = torch.log10(dpred.abs() + 1e-30) - dobs_t.repeat_interleave(
+                n_b, dim=0)
+            w_rep = w_t.repeat_interleave(n_b, dim=0)
+            misfit = ((w_rep * res ** 2).sum(dim=1)
+                      / w_rep.sum(dim=1).clamp_min(1e-30)).cpu().numpy().reshape(
+                          M, n_b)
     runtime = time.time() - t0
     out = []
     for i in range(M):
