@@ -71,6 +71,22 @@ for _fn in ("generate_training_data_1d", "make_fixed_layer_mesh",
             f"main_clean_00 ist veraltet ({m.__file__} hat kein '{_fn}'). "
             f"Bitte git pull und aus dem Repo-Ordner starten.")
 
+# =============================================================================
+# ALLE EINSTELLUNGEN in einem Block - Default fuer Start OHNE CLI-Args
+# (z. B. Spyder %runfile ... --wdir; CLI-Argumente gewinnen ueber CFG)
+# =============================================================================
+CFG = {
+    "n": 10000, "seed": 42,
+    "out": os.path.join("tdem_results", "tdem_dataset"),
+    "sigma_min": 1e-4, "sigma_max": 10.0,
+    "radius_min": 10.0, "radius_max": 100.0,
+    "current_min": 1.0, "current_max": 20.0,
+    "frac_realistic": 0.60, "frac_anomaly": 0.05, "frac_jumpy": 0.10,
+    "n_times": None,                 # None = aus DEV_CONFIG
+    "xlsx": False,                   # True -> zusaetzlich <out>.xlsx (Sheets s. Docstring)
+    "from_json": None,              # z. B. "tdem_results/training_data_n50000_s42_sig0.0001-10.json"
+}
+
 
 def build_sheets(meta, times, thicknesses, models, responses, radii, currents):
     """Baut die Excel-Sheets: [(name, rows)] mit rows = Liste von Zeilen-Listen.
@@ -153,21 +169,21 @@ def main():
     import multiprocessing
     multiprocessing.freeze_support()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--n", type=int, default=10000, help="Anzahl Proben")
-    ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--out", default=os.path.join("tdem_results", "tdem_dataset"),
-                    help="Ausgabepraefix (ohne Endung) -> .npz + .json")
-    ap.add_argument("--sigma-min", type=float, default=1e-4)
-    ap.add_argument("--sigma-max", type=float, default=10.0)
-    ap.add_argument("--radius-min", type=float, default=10.0)
-    ap.add_argument("--radius-max", type=float, default=100.0)
-    ap.add_argument("--current-min", type=float, default=1.0)
-    ap.add_argument("--current-max", type=float, default=20.0)
-    ap.add_argument("--frac-realistic", type=float, default=0.60,
+    ap.add_argument("--n", type=int, default=None, help="Anzahl Proben (Default: CFG n)")
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--out", default=None,
+                    help="Ausgabepraefix (ohne Endung) -> .npz + .json (+ .xlsx mit --xlsx)")
+    ap.add_argument("--sigma-min", type=float, default=None)
+    ap.add_argument("--sigma-max", type=float, default=None)
+    ap.add_argument("--radius-min", type=float, default=None)
+    ap.add_argument("--radius-max", type=float, default=None)
+    ap.add_argument("--current-min", type=float, default=None)
+    ap.add_argument("--current-max", type=float, default=None)
+    ap.add_argument("--frac-realistic", type=float, default=None,
                     help="Anteil unbasiert-realistischer Modelle")
-    ap.add_argument("--frac-anomaly", type=float, default=0.05,
+    ap.add_argument("--frac-anomaly", type=float, default=None,
                     help="Anteil Modelle mit starken Anomalien")
-    ap.add_argument("--frac-jumpy", type=float, default=0.10,
+    ap.add_argument("--frac-jumpy", type=float, default=None,
                     help="Anteil sprunghafter/blockiger Modelle (Rest Zufall)")
     ap.add_argument("--n-times", type=int, default=None,
                     help="Zeitkanaele (default aus DEV_CONFIG)")
@@ -179,6 +195,15 @@ def main():
                     help="bestehenden Trainings-Cache (training_data_n...json) laden "
                          "und exportieren, statt neu zu generieren")
     args = ap.parse_args()
+    # CLI gewinnt, sonst Default aus dem Settings-Block (CFG) oben
+    for _k in ("n", "seed", "out", "sigma_min", "sigma_max", "radius_min",
+               "radius_max", "current_min", "current_max", "frac_realistic",
+               "frac_anomaly", "frac_jumpy", "n_times", "from_json"):
+        _cli = getattr(args, _k)
+        if _cli is None:
+            setattr(args, _k, CFG[_k])
+    if not args.xlsx:
+        args.xlsx = bool(CFG["xlsx"])
 
     cfg = dict(m.DEV_CONFIG)
     n_times = args.n_times or cfg["n_times"]
