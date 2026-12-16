@@ -399,8 +399,8 @@ def main():
         ["sigma_S_per_m", f"{args.sigma_min:.1e} .. {args.sigma_max:.1e} S/m "
                           f"(log-uniform JE SCHICHT; Standard 1e-4 .. 1e1)"],
         ["schichten", f"{n_layer} Schichten = {len(thicknesses)} finite Dicken + Halbraum; "
-                      f"Dicken/Grenzen siehe Sheet mesh_times; models-Spalte L{j+1:02d} = Schicht j+1 "
-                      f"(zwischen layer_top/bot)"],
+                      f"Dicken/Grenzen siehe Sheet mesh_times; models-Spalten L01..L{n_layer:02d} "
+                      f"= Schichten 1..{n_layer} (jeweils zwischen layer_top_m/layer_bot_m)"],
         ["zeitkanaele_s", f"{n_times} Kanaele, log-gleichverteilt {times[0]:.1e} .. "
                           f"{times[-1]:.1e} s (Werte siehe mesh_times)"],
         ["forward_einheit", "responses = dB/dt in T/s (1 T/s = 1e9 nT/s = 1e12 pT/s); "
@@ -427,7 +427,8 @@ def main():
     ]
 
     if args.xlsx:
-        # EINE xlsx-Datei; Daten-Sheets zuerst (models, responses), dann Doku
+        # EINE xlsx-Datei: ERST README (Rohdaten-Beschreibung), dann models, responses,
+        # optional mesh_times
         sheets = build_sheets(readme_rows, times, thicknesses, models, responses,
                               radii, currents, data_only=args.xlsx_data_only)
         engine = write_xlsx(out_abs + ".xlsx", sheets)
