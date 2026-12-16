@@ -474,31 +474,55 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
     runtime_s ist der Anteil am Batch (Gesamtzeit/M).
     """
     times = np.asarray(times, dtype=np.float64)
-    datas = np.atleast_2d(np.asarray(datas, dtype=np.float64))
-    M = datas.shape[0]
     S = int(n_starts)
     n_layer = C["thicknesses"].shape[0] + 1
     nd = m.compute_noise_dt(times, n_stacks=n_stacks)              # (n_times,)
-    nd_M = np.broadcast_to(nd[None, :], datas.shape)
-    _, mask = m._build_inv_features(
-        datas, times, radii=np.full(M, float(radius)),
-        currents=np.full(M, float(current)), noise_dt=nd_M,
-        noise_floor_k=noise_floor_k, dead_time=dead_time, return_mask=True)
-    if str(chan_weight).lower() == "equal":
-        # alle nutzbaren Kanaele gleich gewichten (nur Totzeit/Floor-Maske = 0)
-        w = np.where(mask, 1.0, 0.0)
-    else:
-        # SNR^2-Gewichtung: starke (mittlere) Kanaele dominieren
-        snr2 = (np.abs(datas) / np.maximum(nd_M, 1e-300)) ** 2
-        w = np.where(mask, np.minimum(snr2, w_clip), 0.0)
-        for i in range(M):  # pro Modell auf mittlere Gewichtung 1 normieren
-            mi_ = mask[i]
-            if w[i][mi_].size and w[i][mi_].mean() > 0:
-                w[i] = w[i] / w[i][mi_].mean()
     rdt = torch.float64 if C["C0s"].dtype == torch.complex128 else torch.float32
-    w_t = torch.as_tensor(w, dtype=rdt, device=device)    # (M, n_times)
-    dobs_t = torch.as_tensor(np.log10(np.abs(datas) + 1e-300),
-                              dtype=rdt, device=device)
+    if torch.is_tensor(datas):
+        # datas liegt SCHON auf der GPU (Caller laedt einmalig hoch, Chunks sind
+        # GPU-Slices): dobs/Maske/Gewichte komplett auf der GPU rechnen - kein
+        # H2D/D2H pro Chunk. Maske identisch zu _build_inv_features:
+        # t >= dead_time UND |dB/dt| >= noise_floor_k*noise_dt.
+        d_raw = datas.detach().to(device=device, dtype=torch.float64)
+        M = int(d_raw.shape[0])
+        tt = torch.as_tensor(times, dtype=torch.float64, device=device)
+        nd_t = torch.as_tensor(nd, dtype=torch.float64, device=device)
+        mask_t = (tt >= dead_time)[None, :] & (
+            d_raw.abs() >= noise_floor_k * nd_t[None, :])
+        mask = mask_t.cpu().numpy()        # nur fuer n_usable_channels (einmalig, klein)
+        dobs_t = torch.log10(d_raw.abs() + 1e-300).to(rdt)
+        if str(chan_weight).lower() == "equal":
+            w_t = mask_t.to(rdt)           # alle nutzbaren Kanaele gleich
+        else:
+            snr2 = (d_raw.abs() / torch.clamp(nd_t[None, :], min=1e-300)) ** 2
+            w = torch.where(mask_t, torch.clamp(snr2, max=float(w_clip)),
+                            torch.zeros_like(snr2))
+            n_use = mask_t.sum(dim=1).clamp_min(1.0)
+            w_mean = (w * mask_t).sum(dim=1) / n_use          # mittlere Gew. je Modell
+            w_t = torch.where(mask_t, w / w_mean[:, None].clamp_min(1e-30),
+                              torch.zeros_like(w)).to(rdt)
+    else:
+        datas = np.atleast_2d(np.asarray(datas, dtype=np.float64))
+        M = datas.shape[0]
+        nd_M = np.broadcast_to(nd[None, :], datas.shape)
+        _, mask = m._build_inv_features(
+            datas, times, radii=np.full(M, float(radius)),
+            currents=np.full(M, float(current)), noise_dt=nd_M,
+            noise_floor_k=noise_floor_k, dead_time=dead_time, return_mask=True)
+        if str(chan_weight).lower() == "equal":
+            # alle nutzbaren Kanaele gleich gewichten (nur Totzeit/Floor-Maske = 0)
+            w = np.where(mask, 1.0, 0.0)
+        else:
+            # SNR^2-Gewichtung: starke (mittlere) Kanaele dominieren
+            snr2 = (np.abs(datas) / np.maximum(nd_M, 1e-300)) ** 2
+            w = np.where(mask, np.minimum(snr2, w_clip), 0.0)
+            for i in range(M):  # pro Modell auf mittlere Gewichtung 1 normieren
+                mi_ = mask[i]
+                if w[i][mi_].size and w[i][mi_].mean() > 0:
+                    w[i] = w[i] / w[i][mi_].mean()
+        w_t = torch.as_tensor(w, dtype=rdt, device=device)    # (M, n_times)
+        dobs_t = torch.as_tensor(np.log10(np.abs(datas) + 1e-300),
+                                  dtype=rdt, device=device)
     m_ref = torch.as_tensor(m_ref_log10, dtype=rdt, device=device)
 
     # Tiefen-Fokus: Reg-Gewichte pro Schicht/Schichtgrenze - 1.0 im Fenster
@@ -540,13 +564,20 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
         opt = torch.optim.NAdam([mv], lr=lr)
     else:
         opt = torch.optim.Adam([mv], lr=lr)
-    hist = []
-    best_loss, no_improve = float("inf"), 0
     t0 = time.time()
     w_rep = w_t.repeat_interleave(S, dim=0)          # (M*S, n_times)
     dobs_rep = dobs_t.repeat_interleave(S, dim=0)
     wsum_rep = w_rep.sum(dim=1).clamp_min(1e-30)
+    # Loss-Historie + Early-Stop laufen komplett auf der GPU - KEIN loss.item()
+    # pro Iteration (das waere D2H-Copy + Sync jeden Schritt). Host-Sync nur alle
+    # sync_every Iterationen bzw. an den Print-Punkten (s. u.).
+    sync_every = 10
+    hist_t = torch.empty(int(n_iter), dtype=rdt, device=device)
+    best_t = torch.full((), float("inf"), dtype=rdt, device=device)
+    noimp_t = torch.zeros((), dtype=torch.long, device=device)
+    n_done = 0
     for it in range(n_iter):
+        n_done = it + 1
         # Beta-Schedule wie SimPEG (BetaSchedule): erst stark glaetten (grosses
         # beta_t), dann abkuehlen -> harte Spruenge kommen in der Spaetphase raus
         beta_t = max(beta_min, beta0 * beta_cooling ** it)
@@ -577,25 +608,34 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
         opt.step()
         with torch.no_grad():
             mv.clamp_(lo, hi)
-        hist.append(float(loss_d.detach().cpu()))
-        if hist[-1] < best_loss * (1.0 - early_stop_tol):
-            best_loss, no_improve = hist[-1], 0
-        else:
-            no_improve += 1
-        if no_improve >= early_stop_patience:
-            print(f"    FFNN-Batch early stop nach iter {it+1}/{n_iter} "
-                  f"(Misfit {best_loss:.4f})")
-            break
-        if (it + 1) % 50 == 0 or it == 0:
-            print(f"    FFNN-Batch iter {it+1}/{n_iter}: Misfit(log, Mittel "
-                  f"ueber {M*S} Starts)={hist[-1]:.4f}, beta={beta_t:.2f}")
+        with torch.no_grad():
+            ld = loss_d.detach()
+            hist_t[it] = ld
+            improved = ld < best_t * (1.0 - early_stop_tol)
+            best_t = torch.where(improved, ld, best_t)
+            noimp_t = torch.where(improved, torch.zeros_like(noimp_t),
+                                  noimp_t + 1)
+        if it == 0 or (it + 1) % 50 == 0 or (it + 1) % sync_every == 0:
+            # EIN Sync-Punkt: Print-Werte + Stop-Pruefung in einem Rutsch holen
+            ld_h, ni, bl = (float(hist_t[it].item()), int(noimp_t.item()),
+                            float(best_t.item()))
+            if it == 0 or (it + 1) % 50 == 0:
+                print(f"    FFNN-Batch iter {it+1}/{n_iter}: Misfit(log, Mittel "
+                      f"ueber {M*S} Starts)={ld_h:.4f}, beta={beta_t:.2f}")
+            if ni >= early_stop_patience:
+                print(f"    FFNN-Batch early stop nach iter {it+1}/{n_iter} "
+                      f"(Misfit {bl:.4f})")
+                break
+    hist = hist_t[:n_done].cpu().tolist()        # eine D2H-Kopie am Ende
     runtime = time.time() - t0
     with torch.no_grad():
         dpred = ff_forward_torch(mv * LN10, C, grad_checkpoint=grad_checkpoint)
         res = torch.log10(dpred.abs() + 1e-30) - dobs_rep
         loss_starts_all = ((w_rep * res ** 2).sum(dim=1)
                            / wsum_rep).cpu().numpy().reshape(M, S)
+        dpred_all = dpred.reshape(M, S, dpred.shape[-1])  # (M,S,n_times), bleibt GPU
     m_all = mv.detach().cpu().numpy().reshape(M, S, n_layer)   # log10 sigma
+    dpred_np = dpred_all.cpu().numpy()          # EINE D2H-Kopie fuer das ganze Batch
     print(f"  FFNN-Batch fertig: {M} Modelle x {S} Starts = {M*S} Inversionen "
           f"in {runtime:.1f} s ({runtime/max(M,1)*1e3:.0f} ms pro Modell)")
     out = []
@@ -609,6 +649,7 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
             "p84": 10.0 ** np.percentile(log_all, 84, axis=0),
             "best_start": best,
             "loss_starts": loss_starts_all[i].tolist(),
+            "dpred_best": dpred_np[i, best],   # FF(best) - im Batch auf GPU, eine D2H-Kopie
             "hist": hist,
             "runtime_s": runtime / max(M, 1),
             "n_usable_channels": int(mask[i].sum()),

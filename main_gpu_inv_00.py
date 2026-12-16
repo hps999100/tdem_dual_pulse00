@@ -529,6 +529,10 @@ def main():
         d = datas_field[j]
         sgn = np.sign(d[d != 0][0]) if np.any(d != 0) else 1.0
         datas[j] = np.interp(lt_m, lt_f, d, left=sgn * 1e-300, right=sgn * 1e-300)
+    # Rohdaten EINMAL auf die GPU - Chunks werden als GPU-Slices uebergeben
+    # (invert_ffnn_multi rechnet dobs/Maske/Gewichte dann komplett auf der GPU,
+    #  kein H2D pro Chunk)
+    datas_gpu = torch.as_tensor(datas, dtype=torch.float64, device=device)
 
     # Geometrie-Gruppen (C haengt von R/I ab)
     groups = {}
@@ -613,7 +617,7 @@ def main():
                 grad_checkpoint=cfg["grad_checkpoint"],
                 save_on_cpu=cfg["save_on_cpu"])
             res = ff.invert_ffnn_multi(
-                C, datas_c, times, r, i, device,
+                C, datas_gpu[idc], times, r, i, device,   # GPU-Slice, kein H2D
                 n_iter=n_iter_use, m0_warm=m0_warm, warm_frac=warm_frac,
                 seed=cfg["seed"] + c0, **common)
             # kalter Vergleich im selben Lauf (nur bei Warmstart + Flag)
@@ -622,7 +626,7 @@ def main():
                 print(f"    + kalter Vergleich: {len(idc)} Stationen x "
                       f"{cfg['n_starts']} Starts (n_iter={cfg['n_iter']}) ...")
                 res_cold = ff.invert_ffnn_multi(
-                    C, datas_c, times, r, i, device,
+                    C, datas_gpu[idc], times, r, i, device,  # GPU-Slice, kein H2D
                     n_iter=cfg["n_iter"], m0_warm=None, warm_frac=0.0,
                     seed=cfg["seed"] + c0 + 5000, **common)
             for kc, (j, rj) in enumerate(zip(idc, res)):
@@ -652,12 +656,9 @@ def main():
                         # Faktor des NN-Warmstarts (best-of-N) vs wahres Modell
                         fac_nn = float(10 ** np.median(np.abs(
                             np.log10(m0_warm[kc]) - np.log10(tm))))
-                with torch.no_grad():
-                    dpred = ff.ff_forward_torch(
-                        torch.as_tensor(
-                            np.log10(np.clip(rj["sigma_best"], *cfg["sigma_range"]))
-                            * ff.LN10, dtype=torch.float64 if C["C0s"].dtype == torch.complex128
-                            else torch.float32, device=device)[None, :], C)
+                # dpred_best kommt direkt aus invert_ffnn_multi (dort batched auf
+                # der GPU gerechnet, eine D2H-Kopie pro Chunk) - kein Extra-Forward
+                # und kein H2D/D2H pro Station hier
                 results.append({
                     "name": names[j], "radius_m": float(radii[j]),
                     "current_A": float(currents[j]),
@@ -667,7 +668,7 @@ def main():
                     "n_usable_channels": rj["n_usable_channels"],
                     "runtime_s": rj["runtime_s"], "t_excl_s": te,
                     "data": datas[j].tolist(),
-                    "dpred": dpred.cpu().numpy()[0].tolist(),
+                    "dpred": rj["dpred_best"].tolist(),
                     "noise_dt": nd.tolist(),
                     "true_model": (true_models[j].tolist()
                                    if true_models is not None
