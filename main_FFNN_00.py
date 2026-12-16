@@ -333,20 +333,32 @@ def rTE_forward_torch(m_ln, C, grad_checkpoint=False):
     return torch.cat(parts, dim=1)
 
 
-def ff_forward_torch(m_ln, C, grad_checkpoint=False):
+def ff_forward_torch(m_ln, C, grad_checkpoint=False, tf32=False):
     """ Kompletter SimPEG-1D-TDEM-Forward in torch (identische Filter/Konstanten).
 
     m_ln: (B, n_layer) ln(sigma). Rueckgabe: dB/dt (B, n_times) real, autograd-
     faehig bzgl. m_ln. Entspricht sim.fields()/dpred() fuer Zentralschleife.
+
+    tf32=True: Hankel-Matmuls laufen auf Tensor-Cores (TF32, 10-Bit-Mantisse,
+    fp32-Akkumulator -> rel. Fehler ~1e-3 pro GEMM). Nur lokal um die Matmuls
+    umgeschaltet; die rTE-Rekursion bleibt fp32. Fuer den log10-Misfit der
+    Inversion unerheblich (Rauschdecke ~1e-2); validate_forward bleibt ohne TF32.
     """
-    rTE = rTE_forward_torch(m_ln, C, grad_checkpoint=grad_checkpoint)   # (B, n_freq, n_ul)
+    rTE = rTE_forward_torch(m_ln, C, grad_checkpoint=grad_checkpoint)   # (B, n_freq, n_ul), bleibt fp32
     rTEf = rTE[:, :, None, C["inv_lambs"]]                 # (B, n_freq, 1, n_b)
-    v = (C["C0s"] * rTEf) @ C["j0"] + (C["C1s"] * rTEf) @ C["j1"]
-    v = v @ C["W"].T                                       # (B, n_freq, 1)
-    # (B, n_times) = v_real (B, n_freq) @ As.T (n_freq, n_times)
-    # ACHTUNG: einsum("tj,bf->bt") waere falsch (j != f -> Produkt der Summen);
-    # matmul kontrahiert korrekt ueber die Frequenzachse.
-    return v[..., 0].real @ C["As"].T
+    _old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    if tf32:
+        torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        v = (C["C0s"] * rTEf) @ C["j0"] + (C["C1s"] * rTEf) @ C["j1"]
+        v = v @ C["W"].T                                   # (B, n_freq, 1)
+        # (B, n_times) = v_real (B, n_freq) @ As.T (n_freq, n_times)
+        # ACHTUNG: einsum("tj,bf->bt") waere falsch (j != f -> Produkt der Summen);
+        # matmul kontrahiert korrekt ueber die Frequenzachse.
+        out = v[..., 0].real @ C["As"].T
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = _old_tf32
+    return out
 
 
 def validate_forward(C, thicknesses, times, src_location, rx_location,
@@ -462,8 +474,9 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
                      beta_min=1.0, reg_type="l1",
                      warm_frac=0.5, warm_jitter=0.3,
                      focus_top_m=0.0, focus_bottom_m=1e9, focus_w_out=1.0,
-                     grad_checkpoint=False, save_on_cpu=False):
+                     grad_checkpoint=False, save_on_cpu=False, tf32=False):
     """ FFNN-Inversion fuer M Sondierungen GLEICHER Geometrie in EINEM GPU-Batch.
+    tf32=True: Hankel-Matmuls im FF auf Tensor-Cores (siehe ff_forward_torch).
 
     datas: (M, n_times) dB/dt. Alle M*n_starts Starts laufen parallel als eine
     (M*n_starts, n_layer)-Parametermatrix - ein FF-Durchlauf fuer alle.
@@ -589,10 +602,12 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
             # zurueckholen -> spart VRAM, kostet ~2x Zeit
             with torch.autograd.graph.save_on_cpu():
                 dpred = ff_forward_torch(mv * LN10, C,
-                                         grad_checkpoint=grad_checkpoint)
+                                         grad_checkpoint=grad_checkpoint,
+                                         tf32=tf32)
         else:
             dpred = ff_forward_torch(mv * LN10, C,
-                                     grad_checkpoint=grad_checkpoint)
+                                     grad_checkpoint=grad_checkpoint,
+                                     tf32=tf32)
         res = torch.log10(dpred.abs() + 1e-30) - dobs_rep
         loss_d_all = (w_rep * res ** 2).sum(dim=1) / wsum_rep   # (M*S,)
         loss_d = loss_d_all.mean()
@@ -631,7 +646,8 @@ def invert_ffnn_multi(C, datas, times, radius, current, device,
     hist = hist_t[:n_done].cpu().tolist()        # eine D2H-Kopie am Ende
     runtime = time.time() - t0
     with torch.no_grad():
-        dpred = ff_forward_torch(mv * LN10, C, grad_checkpoint=grad_checkpoint)
+        dpred = ff_forward_torch(mv * LN10, C, grad_checkpoint=grad_checkpoint,
+                                 tf32=tf32)
         res = torch.log10(dpred.abs() + 1e-30) - dobs_rep
         loss_starts_all = ((w_rep * res ** 2).sum(dim=1)
                            / wsum_rep).cpu().numpy().reshape(M, S)
@@ -663,7 +679,8 @@ def invert_direct_bestof_multi(C, inv_model, inv_norm, datas, times,
                                radius, current, device,
                                dead_time=0.0, n_stacks=1024, noise_floor_k=3.0,
                                sigma_bounds=(1e-4, 10.0), n_bestof=10,
-                               chan_weight="equal", w_clip=1e4, seed=42):
+                               chan_weight="equal", w_clip=1e4, seed=42,
+                               tf32=False):
     """Best-of-N one-pass: n_bestof MC-Dropout-Kandidaten des NN (EIN gebatchter
     Forward, nur Dropout an / BatchNorm eval), Physik-Score ALLER Kandidaten durch
     den torch-FF (wieder eine Batch, gleiche Maske/Gewichtung wie FFNN), dann
@@ -763,7 +780,8 @@ def invert_direct_bestof_multi(C, inv_model, inv_norm, datas, times,
                                      min=float(lo), max=float(hi))
             log_cand_t = log_cand_t.reshape(M, n_b, -1)
             dpred = ff_forward_torch(
-                log_cand_t.reshape(-1, log_cand_t.shape[-1]).to(rdt) * LN10, C)
+                log_cand_t.reshape(-1, log_cand_t.shape[-1]).to(rdt) * LN10, C,
+                tf32=tf32)
             res = torch.log10(dpred.abs() + 1e-30) - dobs_t.repeat_interleave(
                 n_b, dim=0)
             w_rep = w_t.repeat_interleave(n_b, dim=0)
@@ -776,7 +794,8 @@ def invert_direct_bestof_multi(C, inv_model, inv_norm, datas, times,
             log_cand = np.clip(log_cand, lo, hi).reshape(M, n_b, -1)
             dpred = ff_forward_torch(
                 torch.as_tensor(log_cand.reshape(-1, log_cand.shape[-1]),
-                                dtype=rdt, device=device) * LN10, C)
+                                dtype=rdt, device=device) * LN10, C,
+                tf32=tf32)
             res = torch.log10(dpred.abs() + 1e-30) - dobs_t.repeat_interleave(
                 n_b, dim=0)
             w_rep = w_t.repeat_interleave(n_b, dim=0)

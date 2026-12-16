@@ -88,6 +88,9 @@ CFG = {
     # Sensor/Rauschen (FGM3D, 20 pT/sqrt(Hz), BW 4000 Hz - siehe main_clean_00)
     "n_stacks": 1024, "noise_floor_k": 3.0,
     "ff_dtype": "complex64",          # fp32 reicht (rel. Fehler ~1e-6)
+    "ff_tf32": True,                  # Hankel-Matmuls auf Tensor-Cores (TF32, fp32-Akkum.,
+                                     # rel. ~1e-3 -> fuer log10-Misfit unerheblich; rTE bleibt
+                                     # fp32). --no-tf32 schaltet aus; validate_forward ohne TF32.
     # Inversion (rein klassisch auf GPU, KEIN NN, kein warm start)
     "n_starts": 4, "n_iter": 150, "inv_lr": 0.05,
     "reg_type": "l1",                    # "l1" (kantenerhaltend) oder "l2"
@@ -362,6 +365,8 @@ def main():
     ap.add_argument("--reg-type", default=None, choices=["l1", "l2"])
     ap.add_argument("--reg-alpha-x", type=float, default=None)
     ap.add_argument("--ff-dtype", default=None, choices=["complex64", "complex128"])
+    ap.add_argument("--no-tf32", action="store_true",
+                    help="TF32-Tensor-Cores fuer die Hankel-Matmuls AUS (Default: an, CFG ff_tf32)")
     ap.add_argument("--grad-checkpoint", action="store_true", default=None,
                     help="rTE-Chunks per Recompute im Backward (weniger VRAM, ~1.3x Zeit)")
     ap.add_argument("--save-on-cpu", action="store_true", default=None,
@@ -395,6 +400,8 @@ def main():
                  ("save_on_cpu", args.save_on_cpu)):
         if v is not None:
             cfg[k] = v
+    if args.no_tf32:
+        cfg["ff_tf32"] = False
 
     # Modus: eine explizite Stations-Quelle (stations/training_json/ffnn_json)
     # schaltet den Synth-Default (synth_n) ab; sonst laeuft --synth.
@@ -419,6 +426,8 @@ def main():
     m.apply_deterministic(cfg)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Geraet: {device}")
+    print(f"FF-TF32 (Hankel-Matmuls auf Tensor-Cores, rTE bleibt fp32): "
+          f"{bool(cfg.get('ff_tf32', True))}")
     if device == "cuda":
         print(f"GPU: {torch.cuda.get_device_name(0)}, "
               f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
@@ -589,6 +598,7 @@ def main():
                     sigma_bounds=tuple(cfg["sigma_range"]),
                     n_bestof=int(cfg["nn_bestof_n"]),
                     chan_weight=cfg["chan_weight"], w_clip=cfg["w_clip"],
+                    tf32=bool(cfg.get("ff_tf32", True)),
                     seed=cfg["seed"] + c0)
                 m0_warm = np.array([rr["sigma_best"] for rr in r_warm])
                 warm_frac, n_iter_use = 1.0, int(cfg["nn_hybrid_iter"])
@@ -614,7 +624,8 @@ def main():
                 focus_bottom_m=cfg["focus_bottom_m"],
                 focus_w_out=cfg["focus_w_out"],
                 grad_checkpoint=cfg["grad_checkpoint"],
-                save_on_cpu=cfg["save_on_cpu"])
+                save_on_cpu=cfg["save_on_cpu"],
+                tf32=bool(cfg.get("ff_tf32", True)))
             res = ff.invert_ffnn_multi(
                 C, datas_gpu[idc], times, r, i, device,   # GPU-Slice, kein H2D
                 n_iter=n_iter_use, m0_warm=m0_warm, warm_frac=warm_frac,
