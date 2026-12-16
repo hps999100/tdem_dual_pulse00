@@ -9,9 +9,12 @@ Pro Probe wird ein eigener Loop-Radius und Sendestrom log-uniform gezogen.
 Ausgabe:
   - <out>.npz  : models, responses, radii, currents, times, thicknesses
   - <out>.json : Meta-Datei mit allen Bereichen + Spalten-Doku
+  - <out>.xlsx : optional (--xlsx), EINE Datei mit Sheets meta / mesh_times /
+                 models / responses - praktisch zum Weitergeben an Kollegen
+                 (braucht openpyxl oder xlsxwriter; sonst CSV-Fallback)
 
-Der Empfaenger kann damit eigene Inversions-Modelle testen, ohne SimPEG selbst
-zu parametrisieren.
+Bestehenden Trainings-Cache direkt exportieren (ohne neu zu rechnen):
+  --from-json tdem_results/training_data_n50000_s42_sig0.0001-10.json --xlsx
 
 Aufruf:  python export_dataset.py --n 10000 --seed 42
                                --out tdem_results/dataset_n10000_s42
@@ -69,6 +72,83 @@ for _fn in ("generate_training_data_1d", "make_fixed_layer_mesh",
             f"Bitte git pull und aus dem Repo-Ordner starten.")
 
 
+def build_sheets(meta, times, thicknesses, models, responses, radii, currents):
+    """Baut die Excel-Sheets: [(name, rows)] mit rows = Liste von Zeilen-Listen.
+    models: (N, n_layer) sigma S/m je Schicht; responses: (N, n_times) dB/dt T/s."""
+    n_layer = models.shape[1]
+    zb = np.concatenate(([0.0], np.cumsum(thicknesses)))   # Schichtgrenzen
+    # --- meta ---
+    meta_rows = [["key", "value"]]
+    for k, v in meta.items():
+        meta_rows.append([k, json.dumps(v, ensure_ascii=False)
+                          if isinstance(v, (dict, list)) else v])
+    # --- mesh_times: Zeiten + Schichtdicken/-grenzen nebeneinander ---
+    n_mesh = max(len(times), len(thicknesses))
+    mesh_rows = [["time_s", "thickness_m", "layer_top_m", "layer_bot_m"]]
+    for i in range(n_mesh):
+        mesh_rows.append([
+            float(times[i]) if i < len(times) else None,
+            float(thicknesses[i]) if i < len(thicknesses) else None,
+            float(zb[i]) if i < len(zb) else None,
+            float(zb[i + 1]) if i + 1 < len(zb) else None,
+        ])
+    # --- models: probe, Geometrie, sigma je Schicht (Zeile 2 = Schicht-Top) ---
+    hdr = (["probe", "radius_m", "current_A"]
+           + [f"L{j + 1:02d}_sigma_S_per_m" for j in range(n_layer)])
+    top_row = ["", "", "schicht_top_m"] + [float(zb[j]) for j in range(n_layer)]
+    models_rows = [hdr, top_row]
+    for i in range(len(models)):
+        models_rows.append([int(i), float(radii[i]), float(currents[i])]
+                           + [float(x) for x in models[i]])
+    # --- responses: probe, Geometrie, dB/dt je Zeitkanal (Header mit t in s) ---
+    rhdr = (["probe", "radius_m", "current_A"]
+            + [f"t={t:.3e}s_dBdt_T_per_s" for t in times])
+    responses_rows = [rhdr]
+    for i in range(len(responses)):
+        responses_rows.append([int(i), float(radii[i]), float(currents[i])]
+                              + [float(x) for x in responses[i]])
+    return [("meta", meta_rows), ("mesh_times", mesh_rows),
+            ("models", models_rows), ("responses", responses_rows)]
+
+
+def write_xlsx(path, sheets):
+    """schreibt sheets [(name, rows)] nach path (.xlsx). rows: Zeilen-Listen
+    (None -> leere Zelle). Rueckgabe: Engine-Name ('openpyxl'/'xlsxwriter')
+    oder None, wenn keine Excel-Bibliothek installiert ist."""
+    def _clean(row):
+        return ["" if v is None else v for v in row]
+    try:
+        import openpyxl
+        try:                                    # write_only = schnell bei 50k Zeilen
+            wb = openpyxl.Workbook(write_only=True)
+            ws0 = wb.active
+            ws0.title = sheets[0][0][:31]
+            wss = [ws0] + [wb.create_sheet(n[:31]) for n, _ in sheets[1:]]
+        except Exception:
+            wb = openpyxl.Workbook()
+            wss = [wb.active]
+            wss[0].title = sheets[0][0][:31]
+            wss += [wb.create_sheet(n[:31]) for n, _ in sheets[1:]]
+        for ws, (name, rows) in zip(wss, sheets):
+            for row in rows:
+                ws.append(_clean(row))
+        wb.save(path)
+        return "openpyxl"
+    except ImportError:
+        pass
+    try:
+        import xlsxwriter
+        wb = xlsxwriter.Workbook(path)
+        for name, rows in sheets:
+            ws = wb.add_worksheet(name[:31])
+            for r, row in enumerate(rows):
+                ws.write_row(r, 0, _clean(row))
+        wb.close()
+        return "xlsxwriter"
+    except ImportError:
+        return None
+
+
 def main():
     import multiprocessing
     multiprocessing.freeze_support()
@@ -91,6 +171,13 @@ def main():
                     help="Anteil sprunghafter/blockiger Modelle (Rest Zufall)")
     ap.add_argument("--n-times", type=int, default=None,
                     help="Zeitkanaele (default aus DEV_CONFIG)")
+    ap.add_argument("--xlsx", action="store_true",
+                    help="zusaetzlich <out>.xlsx schreiben (Sheets: meta, mesh_times, "
+                         "models, responses) - eine Datei zum Weitergeben; braucht "
+                         "openpyxl oder xlsxwriter, sonst CSV-Fallback")
+    ap.add_argument("--from-json", default=None,
+                    help="bestehenden Trainings-Cache (training_data_n...json) laden "
+                         "und exportieren, statt neu zu generieren")
     args = ap.parse_args()
 
     cfg = dict(m.DEV_CONFIG)
@@ -106,26 +193,51 @@ def main():
     os.makedirs(os.path.dirname(out_abs), exist_ok=True)
     out_npz = out_abs + ".npz"
 
-    print(f"Generiere {args.n} Proben (seed={args.seed}, {n_times} Kanaele, "
-          f"{n_layer} Schichten) ...")
-    models, responses, radii, currents = m.generate_training_data_1d(
-        n_samples=args.n,
-        times=times,
-        src_location=src_location,
-        rx_location=rx_location,
-        thicknesses=thicknesses,
-        sigma_range=(args.sigma_min, args.sigma_max),
-        radius=(args.radius_min, args.radius_max),
-        current=(args.current_min, args.current_max),
-        n_workers=cfg["n_workers"],
-        frac_realistic=args.frac_realistic,
-        frac_anomaly=args.frac_anomaly,
-        frac_jumpy=args.frac_jumpy,
-        seed=args.seed,
-        output_file=out_npz,
-        cache_json=None,
-    )
-    print(f"Fertig: {len(models)} Proben -> {out_npz}")
+    if args.from_json:
+        # bestehenden Trainings-Cache laden (kein Neu-Rechnen)
+        with open(args.from_json, encoding="utf-8") as f:
+            d = json.load(f)
+        tmeta = d.get("meta", {})
+        models = np.array(d["models"], dtype=np.float64)
+        responses = np.array(d["responses"], dtype=np.float64)
+        radii = np.array(d["radii"], dtype=np.float64)
+        currents = np.array(d["currents"], dtype=np.float64)
+        n_times = int(tmeta.get("n_times", n_times))
+        times = np.logspace(-5, np.log10(float(tmeta.get("t_max_s", cfg["t_max_s"]))),
+                            n_times)
+        if tmeta.get("thicknesses"):
+            thicknesses = np.array(tmeta["thicknesses"], dtype=np.float64)
+            n_layer = len(thicknesses) + 1
+        if isinstance(tmeta.get("sigma_range"), list):
+            args.sigma_min, args.sigma_max = map(float, tmeta["sigma_range"])
+        if isinstance(tmeta.get("radius"), list):
+            args.radius_min, args.radius_max = map(float, tmeta["radius"])
+        if isinstance(tmeta.get("current"), list):
+            args.current_min, args.current_max = map(float, tmeta["current"])
+        np.savez(out_npz, models=models, responses=responses, radii=radii,
+                 currents=currents, times=times, thicknesses=thicknesses)
+        print(f"Cache geladen: {args.from_json} ({len(models)} Proben) -> {out_npz}")
+    else:
+        print(f"Generiere {args.n} Proben (seed={args.seed}, {n_times} Kanaele, "
+              f"{n_layer} Schichten) ...")
+        models, responses, radii, currents = m.generate_training_data_1d(
+            n_samples=args.n,
+            times=times,
+            src_location=src_location,
+            rx_location=rx_location,
+            thicknesses=thicknesses,
+            sigma_range=(args.sigma_min, args.sigma_max),
+            radius=(args.radius_min, args.radius_max),
+            current=(args.current_min, args.current_max),
+            n_workers=cfg["n_workers"],
+            frac_realistic=args.frac_realistic,
+            frac_anomaly=args.frac_anomaly,
+            frac_jumpy=args.frac_jumpy,
+            seed=args.seed,
+            output_file=out_npz,
+            cache_json=None,
+        )
+        print(f"Fertig: {len(models)} Proben -> {out_npz}")
 
     meta = {
         "n_samples": int(len(models)),
@@ -160,6 +272,24 @@ def main():
     with open(out_abs + ".json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2, ensure_ascii=False)
     print(f"Meta gespeichert: {out_abs}.json")
+
+    if args.xlsx:
+        # EINE xlsx-Datei mit Sheets meta / mesh_times / models / responses
+        sheets = build_sheets(meta, times, thicknesses, models, responses,
+                              radii, currents)
+        engine = write_xlsx(out_abs + ".xlsx", sheets)
+        if engine:
+            print(f"Excel gespeichert: {out_abs}.xlsx "
+                  f"(Sheets: meta, mesh_times, models, responses; via {engine})")
+        else:
+            import csv
+            for tag, rows in (("models", sheets[2][1]), ("responses", sheets[3][1])):
+                with open(out_abs + f"_{tag}.csv", "w", newline="",
+                          encoding="utf-8") as f:
+                    csv.writer(f).writerows(rows)
+            print("WARNUNG: weder openpyxl noch xlsxwriter installiert -> CSV-Fallback: "
+                  f"{out_abs}_models.csv + {out_abs}_responses.csv "
+                  f"( fuer .xlsx: pip install openpyxl)")
 
 
 if __name__ == "__main__":
