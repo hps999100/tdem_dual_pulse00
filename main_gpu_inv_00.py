@@ -110,6 +110,9 @@ CFG = {
                                      # log-Tiefen-Variante (<out>_profile_logdepth.*)
     "plot_max_profile": 20,          # max. Stationen im Profil-Grid (alle, wenn <= Wert)
     "plot_max_fit": 20,              # max. Stationen im Datenfit-Grid
+    "fit_only_usable": False,        # True: im Fit-Plot nur nutzbare Kanaele zeichnen
+                                     # (t>=t_excl & |dB/dt|>=k*noise); False: ungenutzte
+                                     # als hellgraue x markieren + Totzeit schattieren
     # Default-Eingabe fuer Start OHNE CLI-Argumente (z. B. Spyder %runfile):
     # hier eintragen, was invertiert werden soll; CLI-Argumente gewinnen.
     "stations": None,            # Stations-Datei/Verzeichnis (Feld); wenn gesetzt, schaltet
@@ -844,14 +847,27 @@ def main():
             nd = np.array(r["noise_dt"])
             te = r["t_excl_s"]
             use = (times >= te) & (np.abs(d) >= cfg["noise_floor_k"] * nd)
-            ax.plot(times, np.abs(d), "o", ms=3, color="gray", label="beobachtet")
-            ax.plot(times[use], np.abs(dp)[use], "r-", lw=1.5,
-                    label="FF(GPU-Inv)")
+            if cfg.get("fit_only_usable", False):
+                # nur nutzbare Kanaele zeichnen
+                ax.plot(times[use], np.abs(d)[use], "o", ms=3, color="gray",
+                        label="beobachtet (nutzbar)")
+                ax.plot(times[use], np.abs(dp)[use], "r-", lw=1.5,
+                        label="FF(GPU-Inv)")
+            else:
+                # ungenutzte Kanaele abgesetzt als hellgraue x, nutzbare als Punkte
+                ax.plot(times[~use], np.abs(d)[~use], "x", ms=3, color="0.75",
+                        label="nicht nutzbar (t_excl/noise)")
+                ax.plot(times[use], np.abs(d)[use], "o", ms=3, color="gray",
+                        label="beobachtet (nutzbar)")
+                ax.plot(times[use], np.abs(dp)[use], "r-", lw=1.5,
+                        label="FF(GPU-Inv)")
             ax.plot(times, 3 * nd, "k--", lw=1, label="3*noise_dt")
+            ax.axvspan(times[0], te, color="gray", alpha=0.15)   # Totzeit-Bereich
             ax.axvline(te, color="k", lw=0.8, ls=":")
             ax.set_xscale("log"); ax.set_yscale("log")
             ax.set_xlabel("t (s)"); ax.set_ylabel("|dB/dt| (T/s)")
-            ax.set_title(r["name"], fontsize=8)
+            ax.set_title(f"{r['name']} ({int(use.sum())}/{len(times)} Kan.)",
+                         fontsize=8)
             ax.grid(True, alpha=0.3)
         else:
             ax.axis("off")
