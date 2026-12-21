@@ -41,7 +41,8 @@ Aufruf:  python main_gpu_inv_00.py --stations daten/stationen.csv --out tdem_res
          python main_gpu_inv_00.py --synth 20 --radius 10:100 --current 1:20 ...
               # zusaetzlich mit Geometrie-Band (log-uniform je Probe wie im FFNN-Training)
 # Ohne CLI-Args (Spyder %runfile): CFG-Synth-Default synth_n=20 bei 50 m/5 A,
-# out automatisch tdem_results/gpu_inv_synth20_r50_i5.* - nichts weiter einzutragen.
+# out automatisch tdem_results/<YYYYMMDD_HHMMSS>/gpu_inv_synth20_r50_i5.* - nichts
+# weiter einzutragen.
 """
 import argparse
 import json
@@ -118,9 +119,10 @@ CFG = {
     "stations": None,            # Stations-Datei/Verzeichnis (Feld); wenn gesetzt, schaltet
                                  # es synth_n ab (explizite Quelle gewinnt ueber Synth-Default)
     "ffnn_json": None,           # oder: ffnn_results.json eines FFNN-Laufs
-    "out": None,                 # None = automatisch aus dem Modus abgeleitet:
-                                 #   gpu_inv_synth<N>_r.._i.. | gpu_inv_train<N> |
-                                 #   gpu_inv_ffnnjson | gpu_inv_stations   (in tdem_results/)
+    "out": None,                 # None = automatisch aus dem Modus in NEUEM Run-Ordner:
+                                 #   tdem_results/<YYYYMMDD_HHMMSS>/gpu_inv_synth<N>_r.._i..
+                                 #   (bzw. gpu_inv_train<N> | gpu_inv_ffnnjson | gpu_inv_stations);
+                                 #   explizites out (hier oder --out) bleibt in tdem_results/ flach
     "radius": 50.0, "current": 5.0,   # Skalar (fix, z. B. 50.0) ODER [min, max] als Bereich
                                      # (log-uniform je Probe wie im FFNN-Training);
                                      # --stations braucht Skalar (feste Geometrie je Datei)
@@ -384,6 +386,7 @@ def main():
     if args.current is None: args.current = cfg.get("current", 5.0)
     radius_g = _geo_val(args.radius)       # float (fix) oder (min, max)
     current_g = _geo_val(args.current)
+    _out_explicit = (args.out is not None) or bool(cfg.get("out"))  # User-Vorgabe?
     if args.out is None: args.out = cfg.get("out")   # None = automatisch weiter unten
     if args.stations is None: args.stations = cfg.get("stations")
     if args.ffnn_json is None: args.ffnn_json = cfg.get("ffnn_json")
@@ -412,7 +415,9 @@ def main():
     # schaltet den Synth-Default (synth_n) ab; sonst laeuft --synth.
     if args.stations or args.training_json or args.ffnn_json:
         args.synth = 0
-    # out automatisch aus dem Modus, wenn weder CLI noch CFG etwas vorgeben
+    # out automatisch aus dem Modus, wenn weder CLI noch CFG etwas vorgeben.
+    # Ohne explizite Vorgabe -> eigener Run-Ordner tdem_results/<YYYYMMDD_HHMMSS>/
+    # (Caches wie synth_data_*/training_data_*/NN-ckpt bleiben gemeinsam in tdem_results/)
     if not args.out:
         if args.synth:
             base = (f"gpu_inv_synth{int(args.synth)}"
@@ -425,7 +430,13 @@ def main():
             base = "gpu_inv_stations"
         else:
             base = "gpu_inv"
-        args.out = os.path.join("tdem_results", base)
+        if _out_explicit:
+            args.out = os.path.join("tdem_results", base)
+        else:
+            run_dir = os.path.join("tdem_results", time.strftime("%Y%m%d_%H%M%S"))
+            os.makedirs(run_dir, exist_ok=True)
+            args.out = os.path.join(run_dir, base)
+            print(f"Run-Ordner: {run_dir}")
         print(f"out automatisch gesetzt: {args.out}")
 
     m.apply_deterministic(cfg)
