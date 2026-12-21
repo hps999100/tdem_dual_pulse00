@@ -108,6 +108,8 @@ CFG = {
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
     "profile_log_depth": True,       # zusaetzlich zum linearen Profil-Grid auch
                                      # log-Tiefen-Variante (<out>_profile_logdepth.*)
+    "plot_max_profile": 20,          # max. Stationen im Profil-Grid (alle, wenn <= Wert)
+    "plot_max_fit": 20,              # max. Stationen im Datenfit-Grid
     # Default-Eingabe fuer Start OHNE CLI-Argumente (z. B. Spyder %runfile):
     # hier eintragen, was invertiert werden soll; CLI-Argumente gewinnen.
     "stations": None,            # Stations-Datei/Verzeichnis (Feld); wenn gesetzt, schaltet
@@ -747,7 +749,7 @@ def main():
             print(f"NN one-pass (best-of-{cfg.get('nn_bestof_n', 10)}) vs true_model: "
                   f"Median Faktor gesamt = {np.median(nnf):.2f}  ({len(nnf)} Stationen)")
 
-    # --- Plots: Profile (p16/p84-Band + best) + Datenfit (erste Stationen) ---
+    # --- Plots: Profile (p16/p84-Band + best) + Datenfit (bis plot_max_* Stationen) ---
     import matplotlib               # explizit, sonst NameError bei get_backend() unten
     import matplotlib.pyplot as plt
     ftop, fbot = cfg["focus_top_m"], cfg["focus_bottom_m"]
@@ -801,8 +803,8 @@ def main():
                      f"{r['n_usable_channels']}/{cfg['n_times']} Kan.)", fontsize=8)
         ax.grid(True, alpha=0.3)
 
-    n_show = min(12, len(results))
-    ncols = 4
+    n_show = min(int(cfg.get("plot_max_profile", 20)), len(results))
+    ncols = 4 if n_show <= 12 else 5
     nrows = int(np.ceil(n_show / ncols))
     # Varianten: linear + optional log-Tiefe (wie im FFNN: _models + _models_logdepth)
     variants = [(False, "")]
@@ -827,9 +829,9 @@ def main():
         fig.savefig(args.out + f"_profile{suffix}.png", dpi=200)
         fig.savefig(args.out + f"_profile{suffix}.pdf")
 
-    # Datenfit: beobachtetes dB/dt vs FF(invertiertes Modell), erste 6 Stationen
-    n_fit = min(6, len(results))
-    ncols = 3
+    # Datenfit: beobachtetes dB/dt vs FF(invertiertes Modell), bis plot_max_fit Stationen
+    n_fit = min(int(cfg.get("plot_max_fit", 20)), len(results))
+    ncols = 3 if n_fit <= 9 else 4
     nrows = int(np.ceil(n_fit / ncols))
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 3.2 * nrows),
                              squeeze=False)
