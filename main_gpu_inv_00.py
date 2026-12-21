@@ -618,6 +618,7 @@ def main():
         for c0 in range(0, len(idxs), chunk):
             idc = idxs[c0:c0 + chunk]
             m0_warm, warm_frac, n_iter_use = None, 0.0, cfg["n_iter"]
+            dpred_nn_c = None
             if inv_model is not None:
                 # best-of-N one-pass je Station (ein NN-Batch + ein FF-Score-Batch),
                 # dann GPU-Inv warm: alle Starts = best-of-N + Jitter
@@ -632,6 +633,14 @@ def main():
                     seed=cfg["seed"] + c0)
                 m0_warm = np.array([rr["sigma_best"] for rr in r_warm])
                 warm_frac, n_iter_use = 1.0, int(cfg["nn_hybrid_iter"])
+                # FF der NN-best-of-N-Modelle (fuer Fit-Plot) - ein Batch auf der GPU
+                with torch.no_grad():
+                    rdt_g = (torch.float64 if C["C0s"].dtype == torch.complex128
+                             else torch.float32)
+                    dpred_nn_c = ff.ff_forward_torch(
+                        torch.as_tensor(np.log10(m0_warm) * ff.LN10,
+                                        dtype=rdt_g, device=device), C,
+                        tf32=bool(cfg.get("ff_tf32", True)))
             print(f"  Chunk {c0//chunk + 1}: {len(idc)} Stationen x "
                   f"{cfg['n_starts']} Starts (1 GPU-Batch, n_iter={n_iter_use}"
                   + (", WARMSTART best-of-N" if m0_warm is not None else ", kalt")
@@ -705,7 +714,7 @@ def main():
                            f":i{float(currents[j]):.3f}:mi{int(cfg['simpeg_max_iter'])}"
                            f":st{int(cfg['n_stacks'])}:ax{cfg['reg_alpha_x']:g}"
                            f":d{_hl.md5(datas[j].tobytes()).hexdigest()[:10]}")
-                    sp_model, _sp_dp = m.simpeg_inv_cached(
+                    sp_model, _sp_dp = m.simpeg_inv_cached(   # dpred fuer Fit-Plot
                         thicknesses, times, datas[j], float(radii[j]),
                         float(currents[j]), key, noise_dt=nd, dead_time=te,
                         noise_floor_k=cfg["noise_floor_k"],
@@ -740,6 +749,14 @@ def main():
                     "simpeg_model": (sp_model.tolist() if sp_model is not None
                                      else None),
                     "simpeg_factor": fac_sp,
+                    # alle Forward-Kurven fuers Fit-Plot (warm=primary, kalt, NN, SimPEG)
+                    "dpred_simpeg": (_sp_dp.tolist()
+                                     if cfg.get("do_simpeg", True)
+                                     and sp_model is not None else None),
+                    "dpred_cold": (res_cold[kc]["dpred_best"].tolist()
+                                   if res_cold is not None else None),
+                    "dpred_nn": (dpred_nn_c[kc].cpu().numpy().tolist()
+                                 if dpred_nn_c is not None else None),
                 })
         print(f"  Geometrie fertig ({time.time() - t0:.1f} s kum.)")
 
@@ -766,6 +783,11 @@ def main():
         kw["simpeg_models"] = np.array(
             [r["simpeg_model"] if r.get("simpeg_model") is not None
              else [float("nan")] * n_layer for r in results])
+    for _k in ("dpred_cold", "dpred_nn", "dpred_simpeg"):
+        if any(r.get(_k) is not None for r in results):
+            kw[_k + "s"] = np.array([r[_k] if r.get(_k) is not None
+                                      else [float("nan")] * len(times)
+                                      for r in results])
     np.savez_compressed(
         out_npz,
         models=np.array([r["sigma_best"] for r in results]),
@@ -911,20 +933,32 @@ def main():
             nd = np.array(r["noise_dt"])
             te = r["t_excl_s"]
             use = (times >= te) & (np.abs(d) >= cfg["noise_floor_k"] * nd)
+            # alle verfuegbaren Forward-Kurven: warm (primaer/rot), kalt, NN, SimPEG
+            curves = [("FF GPU-Inv warm" if r.get("dpred_cold") is not None
+                       else "FF(GPU-Inv)", dp, "r-", 1.6)]
+            if r.get("dpred_cold") is not None:
+                curves.append(("FF GPU-Inv KALT", np.array(r["dpred_cold"]),
+                               "b:", 1.2))
+            if r.get("dpred_nn") is not None:
+                curves.append(("FF NN best-of-N", np.array(r["dpred_nn"]),
+                               "g--", 1.2))
+            if r.get("dpred_simpeg") is not None:
+                curves.append(("FF SimPEG (CPU)", np.array(r["dpred_simpeg"]),
+                               "m-.", 1.2))
             if cfg.get("fit_only_usable", False):
                 # nur nutzbare Kanaele zeichnen
                 ax.plot(times[use], np.abs(d)[use], "o", ms=3, color="gray",
                         label="beobachtet (nutzbar)")
-                ax.plot(times[use], np.abs(dp)[use], "r-", lw=1.5,
-                        label="FF(GPU-Inv)")
+                for lab, dd, ls, lw in curves:
+                    ax.plot(times[use], np.abs(dd)[use], ls, lw=lw, label=lab)
             else:
                 # ungenutzte Kanaele abgesetzt als hellgraue x, nutzbare als Punkte
                 ax.plot(times[~use], np.abs(d)[~use], "x", ms=3, color="0.75",
                         label="nicht nutzbar (t_excl/noise)")
                 ax.plot(times[use], np.abs(d)[use], "o", ms=3, color="gray",
                         label="beobachtet (nutzbar)")
-                ax.plot(times[use], np.abs(dp)[use], "r-", lw=1.5,
-                        label="FF(GPU-Inv)")
+                for lab, dd, ls, lw in curves:
+                    ax.plot(times[use], np.abs(dd)[use], ls, lw=lw, label=lab)
             ax.plot(times, 3 * nd, "k--", lw=1, label="3*noise_dt")
             ax.axvspan(times[0], te, color="gray", alpha=0.15)   # Totzeit-Bereich
             ax.axvline(te, color="k", lw=0.8, ls=":")
