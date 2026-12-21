@@ -111,11 +111,16 @@ CFG = {
     "focus_top_m": 25.0, "focus_bottom_m": 200.0, "focus_w_out": 4.0,
     "profile_log_depth": True,       # zusaetzlich zum linearen Profil-Grid auch
                                      # log-Tiefen-Variante (<out>_profile_logdepth.*)
-    "plot_max_profile": 20,          # max. Stationen im Profil-Grid (alle, wenn <= Wert)
-    "plot_max_fit": 20,              # max. Stationen im Datenfit-Grid
+    "plot_max_profile": 40,          # max. Stationen im Profil-Grid (alle, wenn <= Wert)
+    "plot_max_fit": 40,              # max. Stationen im Datenfit-Grid
     "fit_only_usable": False,        # True: im Fit-Plot nur nutzbare Kanaele zeichnen
                                      # (t>=t_excl & |dB/dt|>=k*noise); False: ungenutzte
                                      # als hellgraue x markieren + Totzeit schattieren
+    "do_simpeg": True,               # klassische SimPEG-Referenz je Station mitrechnen und
+                                     # als Linie plotten - GECACHED (tdem_results/simpeg_inv_cache.json,
+                                     # Key inkl. Daten-Hash + Params); --no-simpeg schaltet aus.
+                                     # ACHTUNG: erstes Mal pro Station langsam (~30-90 s CPU)
+    "simpeg_max_iter": 50,           # max_iter der SimPEG-Referenz (Cache-Param)
     # Default-Eingabe fuer Start OHNE CLI-Argumente (z. B. Spyder %runfile):
     # hier eintragen, was invertiert werden soll; CLI-Argumente gewinnen.
     "stations": None,            # Stations-Datei/Verzeichnis (Feld); wenn gesetzt, schaltet
@@ -128,7 +133,7 @@ CFG = {
     "radius": 50.0, "current": 5.0,   # Skalar (fix, z. B. 50.0) ODER [min, max] als Bereich
                                      # (log-uniform je Probe wie im FFNN-Training);
                                      # --stations braucht Skalar (feste Geometrie je Datei)
-    "synth_n": 20,                   # Default-Modus: N synthetische Stationen WIE IM FFNN bauen
+    "synth_n": 40,                   # Default-Modus: N synthetische Stationen WIE IM FFNN bauen
                                      # (Cache laden wenn vorhanden, sonst via SimPEG) + invertieren
                                      # + plotten; 0 = aus, dann stations/ffnn_json/training_json setzen
     "training_json": None,           # oder: Trainings-Cache (training_data_n...json) - erste
@@ -379,6 +384,8 @@ def main():
     ap.add_argument("--ff-dtype", default=None, choices=["complex64", "complex128"])
     ap.add_argument("--no-tf32", action="store_true",
                     help="TF32-Tensor-Cores fuer die Hankel-Matmuls AUS (Default: an, CFG ff_tf32)")
+    ap.add_argument("--no-simpeg", action="store_true",
+                    help="SimPEG-Referenzlinie AUS (Default: an, gecached; CFG do_simpeg)")
     ap.add_argument("--grad-checkpoint", action="store_true", default=None,
                     help="rTE-Chunks per Recompute im Backward (weniger VRAM, ~1.3x Zeit)")
     ap.add_argument("--save-on-cpu", action="store_true", default=None,
@@ -415,6 +422,8 @@ def main():
             cfg[k] = v
     if args.no_tf32:
         cfg["ff_tf32"] = False
+    if args.no_simpeg:
+        cfg["do_simpeg"] = False
 
     # Modus: eine explizite Stations-Quelle (stations/training_json/ffnn_json)
     # schaltet den Synth-Default (synth_n) ab; sonst laeuft --synth.
@@ -687,6 +696,24 @@ def main():
                         # Faktor des NN-Warmstarts (best-of-N) vs wahres Modell
                         fac_nn = float(10 ** np.median(np.abs(
                             np.log10(m0_warm[kc]) - np.log10(tm))))
+                # klassische SimPEG-Referenz je Station - GECACHED (erstes Mal pro
+                # Station langsam ~30-90 s CPU, dann Cache-Treffer; Key mit Daten-Hash)
+                sp_model = None
+                fac_sp = None
+                if cfg.get("do_simpeg", True):
+                    key = (f"gpu_inv:{names[j]}:r{float(radii[j]):.3f}"
+                           f":i{float(currents[j]):.3f}:mi{int(cfg['simpeg_max_iter'])}"
+                           f":st{int(cfg['n_stacks'])}:ax{cfg['reg_alpha_x']:g}"
+                           f":d{_hl.md5(datas[j].tobytes()).hexdigest()[:10]}")
+                    sp_model, _sp_dp = m.simpeg_inv_cached(
+                        thicknesses, times, datas[j], float(radii[j]),
+                        float(currents[j]), key, noise_dt=nd, dead_time=te,
+                        noise_floor_k=cfg["noise_floor_k"],
+                        max_iter=int(cfg["simpeg_max_iter"]),
+                        alpha_x=cfg["reg_alpha_x"])
+                    if true_models is not None and true_models[j] is not None:
+                        fac_sp = float(10 ** np.median(np.abs(
+                            np.log10(sp_model) - np.log10(true_models[j]))))
                 # dpred_best kommt direkt aus invert_ffnn_multi (dort batched auf
                 # der GPU gerechnet, eine D2H-Kopie pro Chunk) - kein Extra-Forward
                 # und kein H2D/D2H pro Station hier
@@ -710,6 +737,9 @@ def main():
                     "factor": fac, "factor_focus": fac_f,
                     "nn_factor": fac_nn,
                     "factor_cold": fac_c, "factor_cold_focus": fac_cf,
+                    "simpeg_model": (sp_model.tolist() if sp_model is not None
+                                     else None),
+                    "simpeg_factor": fac_sp,
                 })
         print(f"  Geometrie fertig ({time.time() - t0:.1f} s kum.)")
 
@@ -731,6 +761,10 @@ def main():
     if any(r.get("sigma_cold") is not None for r in results):
         kw["models_cold"] = np.array(
             [r["sigma_cold"] if r.get("sigma_cold") is not None
+             else [float("nan")] * n_layer for r in results])
+    if any(r.get("simpeg_model") is not None for r in results):
+        kw["simpeg_models"] = np.array(
+            [r["simpeg_model"] if r.get("simpeg_model") is not None
              else [float("nan")] * n_layer for r in results])
     np.savez_compressed(
         out_npz,
@@ -767,6 +801,11 @@ def main():
         if nnf:
             print(f"NN one-pass (best-of-{cfg.get('nn_bestof_n', 10)}) vs true_model: "
                   f"Median Faktor gesamt = {np.median(nnf):.2f}  ({len(nnf)} Stationen)")
+        spf = [r["simpeg_factor"] for r in results if r.get("simpeg_factor") is not None]
+        if spf:
+            print(f"SimPEG (CPU, alpha_x={cfg['reg_alpha_x']:g}, max_iter="
+                  f"{cfg['simpeg_max_iter']}) vs true_model: Median Faktor gesamt = "
+                  f"{np.median(spf):.2f}  ({len(spf)} Stationen, gecached)")
 
     # --- Plots: Profile (p16/p84-Band + best) + Datenfit (bis plot_max_* Stationen) ---
     import matplotlib               # explizit, sonst NameError bei get_backend() unten
@@ -798,6 +837,11 @@ def main():
                                                thicknesses)
             ax.plot(sn, -zn if log_depth else zn, "g--", lw=1.4,
                     label="NN one-pass (best-of-N)")
+        if r.get("simpeg_model") is not None:
+            zs, ss = m._model_to_depth_profile(np.array(r["simpeg_model"]),
+                                               thicknesses)
+            ax.plot(ss, -zs if log_depth else zs, "m-.", lw=1.2,
+                    label="SimPEG (CPU, gecached)")
         if r.get("true_model") is not None:
             zt, st = m._model_to_depth_profile(np.array(r["true_model"]),
                                                thicknesses)
@@ -832,7 +876,8 @@ def main():
     if cfg.get("profile_log_depth", True):
         variants.append((True, "_logdepth"))
     for log_depth, suffix in variants:
-        fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3.2 * nrows),
+        pw, ph = (4.0, 3.2) if n_show <= 12 else (3.2, 2.6)   # Panel-Groesse adaptiv
+        fig, axes = plt.subplots(nrows, ncols, figsize=(pw * ncols, ph * nrows),
                                  squeeze=False)
         for k in range(nrows * ncols):
             ax = axes[k // ncols][k % ncols]
@@ -854,7 +899,8 @@ def main():
     n_fit = min(int(cfg.get("plot_max_fit", 20)), len(results))
     ncols = 3 if n_fit <= 9 else 4
     nrows = int(np.ceil(n_fit / ncols))
-    fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 3.2 * nrows),
+    pw, ph = (4.5, 3.2) if n_fit <= 9 else (3.6, 2.6)     # Panel-Groesse adaptiv
+    fig, axes = plt.subplots(nrows, ncols, figsize=(pw * ncols, ph * nrows),
                              squeeze=False)
     for k in range(nrows * ncols):
         ax = axes[k // ncols][k % ncols]
@@ -927,6 +973,14 @@ def main():
                            else np.full(n_layer, np.nan) for r in results])[idx_sec]
         panels.append(("NN one-pass (best-of-N)",
                        np.log10(np.clip(nn_arr, *cfg["sigma_range"])),
+                       "viridis", lo, hi, clab))
+    if any(r.get("simpeg_model") is not None for r in results):
+        sp_arr = np.array([np.asarray(r["simpeg_model"], dtype=np.float64)
+                           if r.get("simpeg_model") is not None
+                           else np.full(n_layer, np.nan)
+                           for r in results])[idx_sec]
+        panels.append(("SimPEG (CPU)",
+                       np.log10(np.clip(sp_arr, *cfg["sigma_range"])),
                        "viridis", lo, hi, clab))
     if has_true:
         tm_arr = np.array([np.asarray(tm, dtype=np.float64) if tm is not None
