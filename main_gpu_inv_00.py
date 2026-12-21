@@ -93,7 +93,9 @@ CFG = {
                                      # rel. ~1e-3 -> fuer log10-Misfit unerheblich; rTE bleibt
                                      # fp32). --no-tf32 schaltet aus; validate_forward ohne TF32.
     # Inversion (rein klassisch auf GPU, KEIN NN, kein warm start)
-    "n_starts": 4, "n_iter": 150, "inv_lr": 0.05,
+    "n_starts": 1, "n_iter": 150, "inv_lr": 0.05,   # Default 1 Start: warm = best-of-N + Hybrid-
+                                                    # Refine (nn_hybrid_iter), kalt via nn_do_cold_compare;
+                                                    # p16-p84-Band wird nur bei n_starts>1 gezeichnet
     "reg_type": "l1",                    # "l1" (kantenerhaltend) oder "l2"
     "reg_alpha_x": 0.02, "reg_alpha_s": 0.0,
     "beta0": 50.0, "beta_cooling": 0.97, "beta_min": 1.0,
@@ -134,10 +136,13 @@ CFG = {
     "n_max": 200,                    # wie viele Proben aus --training-json uebernommen werden
     # Optionaler NN-Warmstart (best-of-N one-pass -> m0_warm); sonst bleibt die
     # Inversion rein klassisch (kalt, m0_warm=None).
-    "nn_warmstart": False,           # True: GPU-Inv startet von best-of-N one-pass
-    "nn_ckpt": None,                 # Laufordner/.pth des one-pass-NN (inversion_mlp_final.pth
-                                     #   + inv_norm_stats.pth); None -> kurzes Training auf
-                                     #   Synth-Cache (nn_train_samples) + speichern
+    "nn_warmstart": True,            # Default an: GPU-Inv startet von best-of-N one-pass
+                                     #   (= NN-Hybrid: best-of-N als Start + nn_hybrid_iter
+                                     #   FFNN-Refine)
+    "nn_ckpt": "tdem_results",       # one-pass-NN aus tdem_results (gpu_inv_nn_final.pth +
+                                     #   inv_norm_stats.pth); fehlt es dort -> einmalig auf
+                                     #   Synth-Cache trainieren (nn_train_samples) + speichern,
+                                     #   ab dann laden. Grosses 500k-NN: "tdem_results/<FFNN-Run>"
     "nn_train_samples": 20000,     # nur fuer Training ohne vorhandenes ckpt
     "train_radius": [10.0, 100.0], "train_current": [1.0, 20.0],  # Band wie FFNN Phase 1
     "nn_epochs": 80, "nn_batch_size": 256, "nn_lr": 2e-3,
@@ -776,8 +781,10 @@ def main():
         _, p84p = m._model_to_depth_profile(np.array(r["p84"]), thicknesses)
         # z ist negativ (0 oben, Tiefe nach unten); log-Variante braucht positive Tiefe
         y = -z if log_depth else z
-        ax.fill_betweenx(y, p16p, p84p, color="tab:red", alpha=0.25,
-                        label="p16-p84")
+        if int(cfg.get("n_starts", 1)) > 1:
+            # Unsicherheits-Band nur sinnvoll bei mehreren Starts
+            ax.fill_betweenx(y, p16p, p84p, color="tab:red", alpha=0.25,
+                            label="p16-p84")
         if r.get("sigma_cold") is not None:
             zc2, sc2 = m._model_to_depth_profile(np.array(r["sigma_cold"]),
                                                 thicknesses)
