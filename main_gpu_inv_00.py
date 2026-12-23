@@ -145,9 +145,11 @@ CFG = {
                                      #   (= NN-Hybrid: best-of-N als Start + nn_hybrid_iter
                                      #   FFNN-Refine)
     "nn_ckpt": "tdem_results",       # one-pass-NN aus tdem_results (gpu_inv_nn_final.pth +
-                                     #   inv_norm_stats.pth); fehlt es dort -> einmalig auf
-                                     #   Synth-Cache trainieren (nn_train_samples) + speichern,
-                                     #   ab dann laden. Grosses 500k-NN: "tdem_results/<FFNN-Run>"
+                                     #   inv_norm_stats.pth); fehlt es dort ODER passt die
+                                     #   Architektur nicht zu nn_hidden_dims -> einmalig neu
+                                     #   trainieren (nn_train_samples) + ueberschreiben, dann laden.
+                                     #   Sweep-NN ([128]x4): "tdem_results/sweep_hidden_dims";
+                                     #   grosses 500k-NN: "tdem_results/<FFNN-Run>"
     "nn_train_samples": 20000,     # nur fuer Training ohne vorhandenes ckpt
     "train_radius": [10.0, 100.0], "train_current": [1.0, 20.0],  # Band wie FFNN Phase 1
     "nn_epochs": 80, "nn_batch_size": 256, "nn_lr": 2e-3,
@@ -298,16 +300,22 @@ def _load_or_train_nn(cfg, times, thicknesses, n_layer, src_location, rx_locatio
         try:
             model.load_state_dict(sd)
         except RuntimeError as e:
-            raise SystemExit(
-                f"NN-Checkpoint {model_file} passt nicht zu n_times={len(times)}, "
-                f"n_layer={n_layer}, hidden={tuple(cfg['nn_hidden_dims'])}: {e}")
-        model.to(device).eval()
-        inv_norm = torch.load(norm_file, map_location="cpu", weights_only=False)
-        print(f"NN-Warmstart: Checkpoint geladen: {model_file} "
-              f"(+ {os.path.basename(norm_file)})")
-        return model, inv_norm
+            # z. B. alte Architektur (512x512x256) vs. nn_hidden_dims=[128]x4:
+            # nicht abbrechen, sondern mit WARNUNG neu trainieren (s. u.)
+            print(f"WARNUNG: NN-Checkpoint {model_file} passt nicht zu "
+                  f"n_times={len(times)}, n_layer={n_layer}, "
+                  f"hidden={tuple(cfg['nn_hidden_dims'])} -> trainiere neu.\n"
+                  f"  ({str(e).splitlines()[0]})")
+            model_file = None
+        if model_file is not None:
+            model.to(device).eval()
+            inv_norm = torch.load(norm_file, map_location="cpu", weights_only=False)
+            print(f"NN-Warmstart: Checkpoint geladen: {model_file} "
+                  f"(+ {os.path.basename(norm_file)})")
+            return model, inv_norm
     if ckpt:
-        print(f"NN-Warmstart: {ckpt} nicht gefunden/vollstaendig -> trainiere neu ...")
+        print(f"NN-Warmstart: {ckpt} nicht gefunden/vollstaendig/inkompatibel "
+              f"-> trainiere neu ...")
     else:
         print(f"NN-Warmstart: kein nn_ckpt -> kurzes one-pass-Training "
               f"({cfg['nn_train_samples']} Proben, {cfg['nn_epochs']} Epochen) ...")
