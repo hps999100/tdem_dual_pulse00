@@ -75,8 +75,9 @@ import main_clean_00 as m
 # eine alte Kopie liegt, fehlen Funktionen -> klarer Fehler statt Raetsel.
 print(f"main_clean_00 geladen von: {m.__file__}")
 import inspect
-for _fn in ("train_inversion_mlp", "invert_direct",
-            "generate_training_data_1d", "turnoff_exclusion_time"):
+for _fn in ("train_inversion_mlp", "invert_direct", "invert_direct_mc_dropout",
+            "apply_deterministic", "generate_training_data_1d",
+            "turnoff_exclusion_time"):
     if not hasattr(m, _fn):
         raise SystemExit(
             f"main_clean_00 ist veraltet ({m.__file__} hat kein '{_fn}'). "
@@ -85,7 +86,8 @@ for _fn in ("train_inversion_mlp", "invert_direct",
 _NEED_KW = {"train_inversion_mlp": ("train_noise", "n_stacks_train",
                                     "noise_floor_k", "loss_type"),
             "generate_training_data_1d": ("frac_realistic", "frac_anomaly",
-                                           "frac_jumpy")}
+                                           "frac_jumpy"),
+            "invert_direct_mc_dropout": ("n_mc", "seed")}
 for _fn, _kws in _NEED_KW.items():
     _miss = [k for k in _kws
              if k not in inspect.signature(getattr(m, _fn)).parameters]
@@ -106,6 +108,9 @@ SWEEP = {
     "n_inv_holdout": 10,                   # Hold-out-Testproben fuers angewendete Inversion
     "eval_weights": {"holdout": 0.6, "halfspace": 0.2, "twolayer": 0.2},  # Gewichte des Eval-Scores
     "tolerance": 0.05,                     # 5 % ueber bestem Test-RMSE
+    "deterministic": True,                 # bit-genau reproduzierbar (wie DEV/FULL/gpu_inv)
+    "n_mc": 1,                             # Eval-Inversion: >1 = MC-Dropout (invert_direct_mc_dropout,
+                                           #   Median ueber n_mc Kandidaten); 1 = bisheriges invert_direct
     # Rauschen wie in DEV/FULL_CONFIG (damit der Sweep die Produktions-Einstellung abbildet):
     "train_noise": True,                   # Noise-Augmentation im Training
     "n_stacks_train": (256.0, 4096.0),    # n_stacks je Trainingsprobe (log-uniform)
@@ -138,10 +143,11 @@ def count_params(model):
 
 
 def main():
+    cfg = dict(m.DEV_CONFIG)
+    m.apply_deterministic(cfg)     # vor der ersten CUDA-Matmul (DEV: deterministic=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Geraet: {device}")
     os.makedirs(SWEEP["out_dir"], exist_ok=True)
-    cfg = dict(m.DEV_CONFIG)
 
     times = np.logspace(-5, np.log10(cfg["t_max_s"]), cfg["n_times"])
     src_location = np.array([0.0, 0.0, 0.5])
@@ -223,6 +229,23 @@ def main():
 
     rows = []
     loss_curves = []  # (train_losses, val_losses) je Kandidat fuer den Loss-Plot
+    models_by_tag = {}   # tag -> (model, norm_stats) fuers ckpt-Export
+    n_mc = int(SWEEP.get("n_mc", 1))
+
+    def _invert(model, norm, data, radius, current, te):
+        # n_mc>1: MC-Dropout (Median ueber n_mc Kandidaten); sonst ein Durchlauf
+        if n_mc > 1:
+            med, _p16, _p84 = m.invert_direct_mc_dropout(
+                model, norm, data, times, radius=radius, current=current,
+                device=device, dead_time=te,
+                noise_floor_k=SWEEP["noise_floor_k"], n_mc=n_mc,
+                seed=SWEEP["seed"])
+            return med
+        return m.invert_direct(
+            model, norm, data, times, radius=radius, current=current,
+            device=device, dead_time=te,
+            noise_floor_k=SWEEP["noise_floor_k"])
+
     for hd in SWEEP["hidden_dims_list"]:
         tag = "x".join(str(h) for h in hd)
         print(f"\n=== inv_hidden_dims={hd} ===")
@@ -243,15 +266,18 @@ def main():
         )
         t_train = time.time() - t0
         loss_curves.append((losses, metrics["val_losses"]))
+        # Kandidaten-Modell + Norm-Statistik speichern (nn_ckpt-tauglich)
+        torch.save(model.state_dict(),
+                   os.path.join(SWEEP["out_dir"], f"inv_final_{tag}.pth"))
+        torch.save(norm_stats,
+                   os.path.join(SWEEP["out_dir"], f"inv_norm_stats_{tag}.pth"))
+        models_by_tag[tag] = (model, norm_stats)
 
         # Standardfaelle (angewendete Inversion auf SimPEG-Forward-Kurven)
         std_fac = {}
         for name, mod in std_models.items():
-            r = m.invert_direct(
-                model, norm_stats, std_data[name], times,
-                radius=radius_test, current=current_test,
-                device=device, dead_time=t_excl_test,
-                noise_floor_k=SWEEP["noise_floor_k"])
+            r = _invert(model, norm_stats, std_data[name], radius_test,
+                        current_test, t_excl_test)
             std_fac[name] = float(10 ** np.median(
                 np.abs(np.log10(r) - np.log10(mod))))
 
@@ -262,10 +288,7 @@ def main():
         for j in idx_inv:
             rj, cj = float(radii[j]), float(currents[j])
             te = m.turnoff_exclusion_time(rj, cj)["t_excl"]
-            res_j = m.invert_direct(
-                model, norm_stats, responses[j], times,
-                radius=rj, current=cj, device=device, dead_time=te,
-                noise_floor_k=SWEEP["noise_floor_k"])
+            res_j = _invert(model, norm_stats, responses[j], rj, cj, te)
             inv_factors.append(float(10 ** np.median(
                 np.abs(np.log10(res_j) - np.log10(models[j])))))
         t_inv_ho = (time.time() - t0) / len(idx_inv)
@@ -290,6 +313,7 @@ def main():
             "inv_median_factor_halfspace": std_fac["halfspace"],
             "inv_median_factor_twolayer": std_fac["twolayer"],
             "eval_score": eval_score,
+            "n_mc": n_mc,
         }
         rows.append(row)
         print(f"  params={row['params']}  test_rmse_log10_sigma="
@@ -362,6 +386,15 @@ def main():
           f"{rec['test_rmse_log10_sigma']:.4f}, "
           f"eval_score={rec['eval_score']:.2f}, "
           f"inv_holdout_faktor={rec['inv_median_factor_holdout']:.2f})")
+    # empfohlenes Modell als nn_ckpt-tauglich exportieren
+    # (main_gpu_inv_00: nn_ckpt=<out_dir> -> inversion_mlp_final.pth + inv_norm_stats.pth)
+    rec_tag = "x".join(map(str, rec["hidden_dims"]))
+    rec_model, rec_norm = models_by_tag[rec_tag]
+    torch.save(rec_model.state_dict(),
+               os.path.join(SWEEP["out_dir"], "inversion_mlp_final.pth"))
+    torch.save(rec_norm, os.path.join(SWEEP["out_dir"], "inv_norm_stats.pth"))
+    print(f"Empfohlenes NN gespeichert: {SWEEP['out_dir']}/inversion_mlp_final.pth "
+          f"+ inv_norm_stats.pth  (gpu_inv: nn_ckpt=r\"{SWEEP['out_dir']}\")")
     return rows, rec
 
 
