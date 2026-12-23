@@ -145,10 +145,10 @@ CFG = {
     "nn_warmstart": True,            # Default an: GPU-Inv startet von best-of-N one-pass
                                      #   (= NN-Hybrid: best-of-N als Start + nn_hybrid_iter
                                      #   FFNN-Refine)
-    "nn_ckpt": "models",             # fertiges NN aus dem ZIP-Ordner models/
-                                     #   (inversion_mlp_final.pth + inv_norm_stats.pth, Arch [128]x4).
-                                     #   Fallback-Suche danach in tdem_results/; fehlt/inkompatibel
-                                     #   ueberall -> einmalig neu trainieren -> tdem_results/.
+    "nn_ckpt": "models",             # NN-Ordner: "models" (falls vorhanden), sonst "tdem_results/"
+                                     #   (ZIP-Pfad mit gpu_inv_nn_final.pth + inv_norm_stats.pth,
+                                     #   Arch [128]x4; Loader sucht beides). Fehlt/inkompatibel ueberall
+                                     #   -> einmalig neu trainieren -> tdem_results/.
                                      #   Alternativen: "tdem_results/sweep_hidden_dims", "tdem_results/<FFNN-Run>"
     "nn_train_samples": 20000,     # nur fuer Training ohne vorhandenes ckpt
     "train_radius": [10.0, 100.0], "train_current": [1.0, 20.0],  # Band wie FFNN Phase 1

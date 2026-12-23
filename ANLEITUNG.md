@@ -47,8 +47,8 @@ Zentralschleife (src = rx = [0, 0, 0.5] m). Quickstart siehe `README.md`.
 - **Inferenz:** `invert_direct` (1 Durchlauf) oder `invert_direct_mc_dropout` (n_mc)
   bzw. `invert_direct_bestof_multi` (best-of-N: N MC-Dropout-Kandidaten in einem Batch,
   Physik-Score via torch-FF, argmin) → **~2 ms pro Station**.
-- **Dateien:** `models/inversion_mlp_final.pth` + `models/inv_norm_stats.pth`
-  (im ZIP enthalten; sonst erster gpu_inv-Lauf trainiert selbst).
+- **Dateien:** `tdem_results/gpu_inv_nn_final.pth` + `tdem_results/inv_norm_stats.pth`
+  (im ZIP enthalten; sonst erster gpu_inv-Lauf trainiert selbst in `tdem_results/`).
 
 ## 4. FFNN-Pipeline (`main_FFNN_00.py`) — Training + Benchmark
 
@@ -76,7 +76,8 @@ Reine Physik-Inversion auf der GPU (torch-FF + autograd), tausende Stationen par
 | SimPEG (Referenz) | — | max_iter 50 | ~30–90 s/Station, Faktor ~86 |
 
 - Default: warm UND kalt je **1 Start** (`n_starts=1`), kalt-Vergleich automatisch
-  (`nn_do_cold_compare`), NN aus `models/` (`nn_ckpt`), TF32 an.
+  (`nn_do_cold_compare`), NN aus `tdem_results/` (Default `nn_ckpt="models"`, Fallback
+  `tdem_results/`), TF32 an.
 - `n_starts > 1` nur für p16–p84-Unsicherheitsband.
 - **Eingaben:** `synth_n` (synthetisch, Cache), `--stations` (Feld-CSV/Verz., Einheiten
   auto), `--training-json` (Cache-Proben), `--ffnn-json` (Benchmark-Stationen).
@@ -99,7 +100,7 @@ Reine Physik-Inversion auf der GPU (torch-FF + autograd), tausende Stationen par
 | `sweep_hidden_dims.py` | Architektur-Sweep des NN (schreibt Empfehlung nach `tdem_results/sweep_hidden_dims/`) |
 | `export_dataset.py` | Datensatz-Export (npz/json/**xlsx** mit README-Sheet, `--from-json`, `--my-models`) |
 | `simpeg_reference.py` | klassische SimPEG-Referenz |
-| `models/`, `data/` | fertiges NN / kleine Datensaetze (im ZIP) |
+| `tdem_results/` | fertiges NN (`gpu_inv_nn_final.pth` + `inv_norm_stats.pth`), Synth-/Trainings-Caches, SimPEG-Cache, Run-Ordner — curated Teil im ZIP via `git add -f` |
 | `README.md` | Quickstart; `TODO.md` | offene Punkte |
 
 **Start (Spyder):** ZIP nach `Downloads` entpacken, Datei speichern,

@@ -13,18 +13,19 @@ optional mit NN-Warmstart (Hybrid) + SimPEG-Referenz (gecached).
 2. Spyder: `main_gpu_inv_00.py` oeffnen, speichern, Zelle:
    `%runfile C:/Users/<user>/Downloads/main_gpu_inv_00.py --wdir`
    → Default: 40 synthetische Stationen (50 m/5 A), warm+kalt je 1 Start,
-   fertiges NN aus `models/` (Warmstart), TF32 an, SimPEG-Linie gecached.
+   fertiges NN aus `tdem_results/` (Warmstart), TF32 an, SimPEG-Linie gecached.
    Ergebnis in `tdem_results/<YYYYMMDD_HHMMSS>/` (JSON/NPZ + Plots: Profil linear+log,
    Datenfit mit allen 4 Forward-Kurven, 2D-Sektion).
 3. Version checken: SHA1 im Start-Log gegen `git log` / Datei-Hash abgleichen
    (Feld-Laptop ohne git: Warnung ist ok, `TDEM_ALLOW_NONREPO=1` silzt sie).
 
 ## Ordner
-- `models/` — fertiges one-pass-NN (`inversion_mlp_final.pth` + `inv_norm_stats.pth`,
-  Arch `[128,128,128,128]`) → siehe `models/README.md`
-- `data/` — kleine Trainings-Datensaetze (JSON-Cache) → siehe `data/README.md`
-- `tdem_results/` — lokal, CWD-relativ; Caches (Synth-/Trainingsdaten, SimPEG-Cache,
-  NN nach erstem Lauf) — git-ignored
+- `tdem_results/` — **im ZIP enthalten** (curated, klein): fertiges one-pass-NN
+  (`gpu_inv_nn_final.pth` + `inv_norm_stats.pth`, Arch `[128,128,128,128]`),
+  Synth-Datensatz (`synth_data_n40_..._r50_i5.json`), SimPEG-Cache
+  (`simpeg_inv_cache.json`). Lokal CWD-relativ; wird beim Lauf ergänzt
+  (neue Run-Ordner `<YYYYMMDD_HHMMSS>/`). Zum Mitnehmen ins Repo: `git add -f tdem_results/...`
+  (nie die großen 50k/500k-Trainingscaches — GitHub-Limit 100 MB/Datei)
 - `main_clean_00.py` — Bibliothek + one-pass-Pipeline (CRLF!)
 - `main_FFNN_00.py` — FFNN-Pipeline + Benchmark vs SimPEG (auch Bibliothek fuer gpu_inv)
 - `main_gpu_inv_00.py` — reine GPU-Inversion (kalt/warm/NN/SimPEG-Vergleich, Plots) — **Haupt-Entrypoint**
