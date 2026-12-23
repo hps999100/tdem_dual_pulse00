@@ -47,6 +47,7 @@ Aufruf:  python main_gpu_inv_00.py --stations daten/stationen.csv --out tdem_res
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 
@@ -605,6 +606,16 @@ def main():
     # (invert_ffnn_multi rechnet dobs/Maske/Gewichte dann komplett auf der GPU,
     #  kein H2D pro Chunk)
     datas_gpu = torch.as_tensor(datas, dtype=torch.float64, device=device)
+
+    # SimPEG-Cache: wenn nur in data/ (ZIP) vorhanden, nach tdem_results/ uebernehmen
+    # (lesen+schreiben bleibt in tdem_results/; Cache-Keys enthalten Daten-Hash,
+    #  treffen also nur bei identischen Stationen/Parametern)
+    _sp_data = os.path.join("data", "simpeg_inv_cache.json")
+    _sp_res = os.path.join("tdem_results", "simpeg_inv_cache.json")
+    if not os.path.exists(_sp_res) and os.path.exists(_sp_data):
+        os.makedirs("tdem_results", exist_ok=True)
+        shutil.copy(_sp_data, _sp_res)
+        print(f"SimPEG-Cache aus data/ (ZIP) uebernommen: {_sp_res}")
 
     # Geometrie-Gruppen (C haengt von R/I ab)
     groups = {}
