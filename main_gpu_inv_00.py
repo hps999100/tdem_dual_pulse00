@@ -265,8 +265,9 @@ def read_stations(path, default_radius, default_current):
 
 def _load_or_train_nn(cfg, times, thicknesses, n_layer, src_location, rx_location, device):
     """One-pass-NN fuer den Warmstart: vorhandenes Checkpoint laden (nn_ckpt =
-    Laufordner mit inversion_mlp_final.pth/tdem_inversion_checkpoint.pth +
-    inv_norm_stats.pth) ODER kurzes Training auf dem Synth-Cache
+    Laufordner mit inversion_mlp_final.pth/gpu_inv_nn_final.pth (oder
+    tdem_inversion_checkpoint.pth/gpu_inv_nn_ckpt.pth) + inv_norm_stats.pth)
+    ODER kurzes Training auf dem Synth-Cache
     (nn_train_samples, Band train_radius/train_current wie FFNN Phase 1).
     Speichert das neue NN als tdem_results/gpu_inv_nn_ckpt.pth +
     inv_norm_stats.pth + gpu_inv_nn_final.pth (naechster Lauf: nn_ckpt setzen).
@@ -276,7 +277,8 @@ def _load_or_train_nn(cfg, times, thicknesses, n_layer, src_location, rx_locatio
     model_file = norm_file = None
     if ckpt:
         if os.path.isdir(ckpt):
-            for cand in ("inversion_mlp_final.pth", "tdem_inversion_checkpoint.pth"):
+            for cand in ("inversion_mlp_final.pth", "gpu_inv_nn_final.pth",
+                         "tdem_inversion_checkpoint.pth", "gpu_inv_nn_ckpt.pth"):
                 p = os.path.join(ckpt, cand)
                 if os.path.exists(p):
                     model_file = p
@@ -364,8 +366,9 @@ def main():
     ap.add_argument("--nn-warmstart", action="store_true", default=None,
                     help="GPU-Inv mit best-of-N one-pass warmstarten (m0_warm, warm_frac=1)")
     ap.add_argument("--nn-ckpt", default=None,
-                    help="Laufordner oder .pth des one-pass-NN (inversion_mlp_final.pth + "
-                         "inv_norm_stats.pth); ohne Angabe -> kurzes Training auf Synth-Cache")
+                    help="Laufordner oder .pth des one-pass-NN (inversion_mlp_final.pth / "
+                         "gpu_inv_nn_final.pth + inv_norm_stats.pth); ohne Angabe -> kurzes "
+                         "Training auf Synth-Cache")
     ap.add_argument("--nn-train-samples", type=int, default=None)
     ap.add_argument("--nn-epochs", type=int, default=None)
     ap.add_argument("--nn-bestof-n", type=int, default=None)
