@@ -151,7 +151,7 @@ CFG = {
     "nn_train_samples": 20000,     # nur fuer Training ohne vorhandenes ckpt
     "train_radius": [10.0, 100.0], "train_current": [1.0, 20.0],  # Band wie FFNN Phase 1
     "nn_epochs": 80, "nn_batch_size": 256, "nn_lr": 2e-3,
-    "nn_hidden_dims": [512, 512, 256],
+    "nn_hidden_dims": [128, 128, 128, 128],  # muss zum nn_ckpt passen (Sweep-Empfehlung [128]x4)
     "nn_bestof_n": 10,               # MC-Dropout-Kandidaten je Station (Physik-Score via FF)
     "nn_hybrid_iter": 60,            # Iterationen der warmen GPU-Inv (statt n_iter)
     "nn_warm_jitter": 0.3,            # Jitter (dex) der warmen Starts

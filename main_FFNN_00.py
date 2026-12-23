@@ -194,7 +194,7 @@ FULL_CONFIG = {
     "radius": (10.0, 100.0), "current": (1.0, 20.0), "n_workers": None,
     "radius_test": 20.0, "current_test": 5.0,
     "test_geometries": [(20.0, 5.0), (50.0, 5.0)],   # FULL: 20 m UND 50 m, jeweils I=5 A (DEV-vergleichbar)
-    "inv_hidden_dims": [128] * 8,
+    "inv_hidden_dims": [128, 128, 128, 128],   # FULL: Sweep(10k)-Empfehlung uebernommen (test_rmse 0.9597, eval 1.88); vorher [128]x8 vom 100k-Sweep
     "epochs": 300, "batch_size": 2048, "lr": 2e-3, "loss_type": "rms",
     "train_noise": True, "n_stacks_train": (256.0, 4096.0),
     "noise_floor_k": 3.0, "n_stacks": 1024,

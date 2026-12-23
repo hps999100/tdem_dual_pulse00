@@ -223,7 +223,7 @@ DEV_CONFIG = {
     "current_test": 5.0,                     # Tests (Skalar, im Bereich)
 
     # Phase 2: Inversions-NN trainieren (Kurve -> Untergrund)
-    "inv_hidden_dims": [128, 128, 128, 128],      # DEV: schmal-tief gewinnt bei wenig Daten,
+    "inv_hidden_dims": [128, 128, 128, 128],      # DEV+Sweep(10k): Empfehlung [128]x4 (test_rmse 0.9597, eval 1.88),
                                              # Sweep siehe sweep_hidden_dims.py
     "use_mc_dropout": True,                 # 1 Netz + mc_dropout_n stochastische
                                              # Durchlaeufe (Dropout an) statt K-Ensemble
@@ -303,7 +303,7 @@ FULL_CONFIG = {
     "current_test": 5.0,                     # Tests (Skalar, im Bereich)
 
     # Phase 2: Inversions-NN trainieren
-    "inv_hidden_dims": [128, 128, 128, 128, 128, 128, 128, 128],      # FULL: 100k-Sweep -> tief-schmal (128x8) bester Eval-Score 2.90; reines Test-RMSE gewinnt 512x4 (0.735), angewendete Inversion aber 128x8
+    "inv_hidden_dims": [128, 128, 128, 128],      # FULL: Sweep(10k, n_mc-Eval) empfiehlt [128]x4: bestes test_rmse 0.9537, Rec [128]x4 (0.9597, eval_score 1.88, holdout-Faktor 2.10) -> uebernommen
     "use_mc_dropout": True,                 # 1 Netz + mc_dropout_n stochastische
                                              # Durchlaeufe (Dropout an) statt K-Ensemble
     "mc_dropout_n": 32,                      # MC-Dropout-Durchlaeufe fuer p16/p84
