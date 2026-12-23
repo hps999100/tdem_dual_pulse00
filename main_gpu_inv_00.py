@@ -264,6 +264,21 @@ def read_stations(path, default_radius, default_current):
     return times, datas, radii, currents, names
 
 
+def _cache_path(name):
+    """Cache-Datei aufloesen: zuerst tdem_results/ (lokal, wird beschrieben), sonst
+    data/ (aus dem GitHub-ZIP mitgeliefert). Wenn nirgends vorhanden -> tdem_results/
+    (dort wird neu generiert und gespeichert). Beim Laden aus data/ mit passendem
+    Header wird NICHT zurueckgeschrieben (generate_training_data_1d gibt early zurück)."""
+    p_res = os.path.join("tdem_results", name)
+    if os.path.exists(p_res):
+        return p_res
+    p_data = os.path.join("data", name)
+    if os.path.exists(p_data):
+        print(f"Cache aus data/ (ZIP) verwendet: {p_data}")
+        return p_data
+    return p_res
+
+
 def _load_or_train_nn(cfg, times, thicknesses, n_layer, src_location, rx_location, device):
     """One-pass-NN fuer den Warmstart: vorhandenes Checkpoint laden (nn_ckpt =
     Laufordner mit inversion_mlp_final.pth/gpu_inv_nn_final.pth (oder
@@ -327,7 +342,8 @@ def _load_or_train_nn(cfg, times, thicknesses, n_layer, src_location, rx_locatio
         print(f"NN-Warmstart: kein nn_ckpt -> kurzes one-pass-Training "
               f"({cfg['nn_train_samples']} Proben, {cfg['nn_epochs']} Epochen) ...")
     n_tr = int(cfg["nn_train_samples"])
-    cache_json = m.training_cache_name(n_tr, cfg["seed"], tuple(cfg["sigma_range"]))
+    cache_json = _cache_path(os.path.basename(
+        m.training_cache_name(n_tr, cfg["seed"], tuple(cfg["sigma_range"]))))
     models, responses, radii, currents = m.generate_training_data_1d(
         n_samples=n_tr, times=times,
         src_location=src_location, rx_location=rx_location,
@@ -495,8 +511,7 @@ def main():
         # Cache (Radius-Bereich) nicht ueberschrieben wird. generate_training_data_1d
         # liest den Cache bei passendem Header, sonst neu via SimPEG + speichert.
         n_synth = int(args.synth)
-        cache_json = os.path.join(
-            "tdem_results",
+        cache_json = _cache_path(
             f"synth_data_n{n_synth}_s{cfg['seed']}_sig{cfg['sigma_range'][0]:g}-"
             f"{cfg['sigma_range'][1]:g}_r{_geo_tag(radius_g)}_i{_geo_tag(current_g)}.json")
         models_s, responses_s, radii_s, currents_s = m.generate_training_data_1d(
