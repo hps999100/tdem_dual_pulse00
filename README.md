@@ -1,5 +1,8 @@
 # tdem_dual_pulse00 — TDEM-1D Surrogate/ML-Pipeline (Graphit-Flöz, ~60 m, Sensys FGM3D)
 
+Ausführliche Doku (Grundlagen, SimPEG-Referenz, one-pass NN, FFNN, GPU-Inversion
+kalt/warm): siehe **[ANLEITUNG.md](ANLEITUNG.md)**.
+
 Forward: exakter 1D-Port von SimPEG nach PyTorch/GPU (autograd, validiert auf 1e-6 fp64).
 Inversion: one-pass NN (best-of-N MC-Dropout) + reine GPU-Inversion (`main_gpu_inv_00.py`)
 optional mit NN-Warmstart (Hybrid) + SimPEG-Referenz (gecached).
