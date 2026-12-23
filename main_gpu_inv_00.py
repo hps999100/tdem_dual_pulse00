@@ -144,12 +144,11 @@ CFG = {
     "nn_warmstart": True,            # Default an: GPU-Inv startet von best-of-N one-pass
                                      #   (= NN-Hybrid: best-of-N als Start + nn_hybrid_iter
                                      #   FFNN-Refine)
-    "nn_ckpt": "tdem_results",       # one-pass-NN aus tdem_results (gpu_inv_nn_final.pth +
-                                     #   inv_norm_stats.pth); fehlt es dort ODER passt die
-                                     #   Architektur nicht zu nn_hidden_dims -> einmalig neu
-                                     #   trainieren (nn_train_samples) + ueberschreiben, dann laden.
-                                     #   Sweep-NN ([128]x4): "tdem_results/sweep_hidden_dims";
-                                     #   grosses 500k-NN: "tdem_results/<FFNN-Run>"
+    "nn_ckpt": "models",             # fertiges NN aus dem ZIP-Ordner models/
+                                     #   (inversion_mlp_final.pth + inv_norm_stats.pth, Arch [128]x4).
+                                     #   Fallback-Suche danach in tdem_results/; fehlt/inkompatibel
+                                     #   ueberall -> einmalig neu trainieren -> tdem_results/.
+                                     #   Alternativen: "tdem_results/sweep_hidden_dims", "tdem_results/<FFNN-Run>"
     "nn_train_samples": 20000,     # nur fuer Training ohne vorhandenes ckpt
     "train_radius": [10.0, 100.0], "train_current": [1.0, 20.0],  # Band wie FFNN Phase 1
     "nn_epochs": 80, "nn_batch_size": 256, "nn_lr": 2e-3,
@@ -278,18 +277,26 @@ def _load_or_train_nn(cfg, times, thicknesses, n_layer, src_location, rx_locatio
     ckpt = cfg.get("nn_ckpt")
     model_file = norm_file = None
     if ckpt:
-        if os.path.isdir(ckpt):
-            for cand in ("inversion_mlp_final.pth", "gpu_inv_nn_final.pth",
-                         "tdem_inversion_checkpoint.pth", "gpu_inv_nn_ckpt.pth"):
-                p = os.path.join(ckpt, cand)
-                if os.path.exists(p):
-                    model_file = p
+        # Such-Ordner: nn_ckpt zuerst, dann tdem_results/ (lokale Caches) -
+        # erst wenn nirgends ein komplettes Paar (Modell + inv_norm_stats.pth) liegt,
+        # wird unten neu trainiert
+        dirs = [ckpt] + ([] if ckpt == "tdem_results" else ["tdem_results"])
+        for d in dirs:
+            if os.path.isdir(d):
+                for cand in ("inversion_mlp_final.pth", "gpu_inv_nn_final.pth",
+                             "tdem_inversion_checkpoint.pth", "gpu_inv_nn_ckpt.pth"):
+                    p = os.path.join(d, cand)
+                    if os.path.exists(p):
+                        model_file = p
+                        break
+                if model_file:
+                    norm_file = os.path.join(d, "inv_norm_stats.pth")
                     break
-            norm_file = os.path.join(ckpt, "inv_norm_stats.pth")
-        elif os.path.isfile(ckpt):
-            model_file = ckpt
-            norm_file = os.path.join(os.path.dirname(ckpt) or ".",
-                                     "inv_norm_stats.pth")
+            elif os.path.isfile(d):
+                model_file = d
+                norm_file = os.path.join(os.path.dirname(d) or ".",
+                                         "inv_norm_stats.pth")
+                break
     if model_file and os.path.exists(model_file) and norm_file and os.path.exists(norm_file):
         model = m.TDEMInversionMLP(n_time_channels=len(times),
                                    n_model_params=n_layer,
